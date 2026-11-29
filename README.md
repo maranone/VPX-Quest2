@@ -79,14 +79,7 @@ Nudging with the thumbstick is off by default on Quest, so stick drift can't mov
 - The PinMAME path defaults to `/sdcard/vpx`.
 - Optional "portable" build: tables, ROMs and nvram are bundled into the APK and unpacked to `/sdcard/vpx` on first launch (`BundleInstaller.kt`). Only use this with content you are allowed to redistribute.
 
-**Bonus: procedural tower table** (`tower/`)
-- `gen_tower.py` generates a 10-floor table from a random seed. Each floor has its own flippers, bumpers and lift saucer, plus a jackpot on the top floor. It builds on the stock `blankTable.vpx` and uses [vpxtool](https://github.com/francisdb/vpxtool) to assemble the result.
-- To generate one:
-  ```
-  vpxtool extract blankTable.vpx
-  python gen_tower.py <seed>
-  vpxtool assemble out tower.vpx
-  ```
+
 
 ---
 
@@ -97,7 +90,6 @@ vpinball/                    changed and new files, at their upstream paths
 patches/vpinball-quest.patch the same changes as one diff against upstream vpinball
 patches/bgfx-quest.patch     bgfx renderer_gl / glimports (multiview MSAA) + shaderc (multiview, mediump)
 tools/                       build / install helpers (Windows + adb)
-tower/                       procedural tower table generator
 ```
 
 ## Building
