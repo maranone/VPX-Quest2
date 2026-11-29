@@ -1,0 +1,162 @@
+--- a/src/glimports.h
++++ b/src/glimports.h
+@@ -245,6 +245,8 @@
+ typedef void           (GL_APIENTRYP PFNGLPUSHGROUPMARKEREXTPROC) (GLsizei length, const GLchar *marker);
+ typedef void           (GL_APIENTRYP PFNGLPOPGROUPMARKEREXTPROC) (void);
+ typedef void           (GL_APIENTRYP PFNGLFRAMEBUFFERTEXTURE2DMULTISAMPLEIMGPROC)(GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level, GLsizei samples);
++typedef void           (GL_APIENTRYP PFNGLFRAMEBUFFERTEXTUREMULTIVIEWOVRPROC)(GLenum target, GLenum attachment, GLuint texture, GLint level, GLint baseViewIndex, GLsizei numViews);
++typedef void           (GL_APIENTRYP PFNGLFRAMEBUFFERTEXTUREMULTISAMPLEMULTIVIEWOVRPROC)(GLenum target, GLenum attachment, GLuint texture, GLint level, GLsizei samples, GLint baseViewIndex, GLsizei numViews);
+ #endif // GL_IMPORT_TYPEDEFS
+ 
+ #if BGFX_USE_GL_DYNAMIC_LIB
+@@ -543,6 +545,8 @@
+ 
+ GL_IMPORT______(true,  PFNGLGETTRANSLATEDSHADERSOURCEANGLEPROC,    glGetTranslatedShaderSourceANGLE);
+ GL_IMPORT______(true, PFNGLFRAMEBUFFERTEXTURE2DMULTISAMPLEIMGPROC, glFramebufferTexture2DMultisampleEXT);
++GL_IMPORT______(true, PFNGLFRAMEBUFFERTEXTUREMULTIVIEWOVRPROC, glFramebufferTextureMultiviewOVR);
++GL_IMPORT______(true, PFNGLFRAMEBUFFERTEXTUREMULTISAMPLEMULTIVIEWOVRPROC, glFramebufferTextureMultisampleMultiviewOVR);
+ GL_IMPORT______(true,  PFNGLPOLYGONMODEPROC,                       glPolygonModeANGLE);
+ GL_IMPORT______(true,  PFNGLPOLYGONMODEPROC,                       glPolygonModeNV);
+ GL_IMPORT______(true,  PFNGLPOLYGONOFFSETCLAMPPROC,                glPolygonOffsetClampEXT);
+--- a/src/renderer_gl.cpp
++++ b/src/renderer_gl.cpp
+@@ -8430,6 +8430,36 @@
+ 						{
+ 							if (1 < at.numLayers)
+ 							{
++#if BGFX_CONFIG_RENDERER_OPENGLES
++								// VPX: attach all layers as the views of a GL_OVR_multiview2 framebuffer (layered attachments do not exist on GLES)
++								// VPX: MSAA resolved in tile memory (GL_OVR_multiview_multisampled_render_to_texture): the multisampled surface never leaves the GPU tile
++								static const bool s_vpxMsaaMultiview = NULL != glFramebufferTextureMultisampleMultiviewOVR
++									&& NULL != bx::strFind( (const char*)glGetString(GL_EXTENSIONS), "GL_OVR_multiview_multisampled_render_to_texture");
++								const uint32_t vpxSamples = bx::min<uint32_t>(4, getTextureMsaaSamples(TextureFormat::Enum(texture.m_textureFormat), texture.m_flags) );
++								if (s_vpxMsaaMultiview && 1 < vpxSamples)
++								{
++									GL_CHECK(glFramebufferTextureMultisampleMultiviewOVR(GL_FRAMEBUFFER
++										, attachment
++										, texture.m_id
++										, at.mip
++										, vpxSamples
++										, at.layer
++										, at.numLayers
++										) );
++								}
++								else if (NULL != glFramebufferTextureMultiviewOVR)
++								{
++									GL_CHECK(glFramebufferTextureMultiviewOVR(GL_FRAMEBUFFER
++										, attachment
++										, texture.m_id
++										, at.mip
++										, at.layer
++										, at.numLayers
++										) );
++								}
++								else
++#endif
++								{
+ 								const GLuint viewId = texture.getViewId(uint8_t(at.mip), 1, at.layer, at.numLayers);
+ 
+ 								BX_ASSERT(0 == at.layer || viewId != texture.m_id
+@@ -8441,6 +8471,7 @@
+ 									, viewId
+ 									, viewId == texture.m_id ? at.mip : 0
+ 									) );
++								}
+ 							}
+ 							else
+ 							{
+--- a/tools/shaderc/shaderc.cpp
++++ b/tools/shaderc/shaderc.cpp
+@@ -157,6 +157,13 @@
+ 	// To be use from vertex program require:
+ 	// https://www.khronos.org/registry/OpenGL/extensions/ARB/ARB_shader_viewport_layer_array.txt
+ 	// DX11 11_1 feature level
++	static const char* s_OVR_multiview[] =
++	{
++		"gl_ViewID_OVR",
++		"num_views",
++		NULL
++	};
++
+ 	static const char* s_ARB_shader_viewport_layer_array[] =
+ 	{
+ 		"gl_ViewportIndex",
+@@ -2548,6 +2555,14 @@
+ 									);
+ 							}
+ 
++							// VPX: multiview (ESSL vertex/fragment shaders reading the view index)
++							if (!bx::findIdentifierMatch(input, s_OVR_multiview).isEmpty() )
++							{
++								code.addPrintf(
++									  "#extension GL_OVR_multiview2 : require\n"
++									);
++							}
++
+ 							if (!bx::findIdentifierMatch(input, "float16_t").isEmpty() )
+ 							{
+ 								code.addPrintf(
+--- a/tools/shaderc/shaderc_glsl.cpp
++++ b/tools/shaderc/shaderc_glsl.cpp
+@@ -107,6 +107,35 @@
+ 		return false;
+ 	}
+ 
++	// VPX: SPIR-V Cross declares every temporary highp since the source shaders carry no precision hints. On Adreno (Quest)
++	// that runs all lighting math at FP32. Relax the material fragment shaders to FP16 (mediump): temporaries and the normal
++	// input become mediump, while texture coordinates / positions inputs and all uniforms keep their declared precision.
++	static bool vpxIsMaterialShader(const bx::String& _path)
++	{
++		static const char* s_materials[] = { "fs_basic_", "fs_ball_", "fs_classic_light_", "fs_light_", "fs_decal_", "fs_flasher_" };
++		const bx::StringView path(_path);
++		for (const char* m : s_materials)
++			if (!bx::strFind(path, m).isEmpty() && bx::strFind(path, "debug").isEmpty())
++				return true;
++		return false;
++	}
++
++	static void vpxRelaxPrecision(std::string& _s)
++	{
++		auto replaceFrom = [&_s](size_t _from, const std::string& _a, const std::string& _b)
++		{
++			for (size_t p = _s.find(_a, _from); p != std::string::npos; p = _s.find(_a, p + _b.size()))
++				_s.replace(p, _a.size(), _b);
++		};
++		replaceFrom(0, "in highp vec3 v_normal;", "in mediump vec3 v_normal;");
++		const size_t body = _s.find("\nvoid ");
++		if (body == std::string::npos)
++			return;
++		static const char* s_types[] = { "float", "vec2", "vec3", "vec4", "mat2", "mat3", "mat4" };
++		for (const char* t : s_types)
++			replaceFrom(body, std::string("highp ") + t, std::string("mediump ") + t);
++	}
++
+ 	static bool compileSpirvCross(const Options& _options, uint32_t _version, const bx::StringView& _code, bx::WriterI* _shaderWriter, bx::WriterI* _messageWriter)
+ 	{
+ 		bx::ErrorAssert messageErr;
+@@ -240,6 +269,11 @@
+ 			compilerOptions.vulkan_semantics                   = false;
+ 			compilerOptions.enable_420pack_extension           = false;
+ 			compilerOptions.emit_uniform_buffer_as_plain_uniforms = true;
++			// VPX: ESSL vertex shaders using gl_ViewID_OVR are emitted as 2-view GL_OVR_multiview2 shaders
++			if (es && 'v' == _options.shaderType && (!bx::strFind(_code, "gl_ViewID_OVR").isEmpty() || !bx::strFind(_code, "num_views").isEmpty() ) )
++			{
++				compilerOptions.ovr_multiview_view_count = 2;
++			}
+ 			compiler.set_common_options(compilerOptions);
+ 
+ 			spirv_cross::ShaderResources resources = compiler.get_shader_resources();
+@@ -298,7 +332,12 @@
+ 			}
+ 
+ 			bx::StringBuilder compiledSource;
+-			compiledSource.set(toStringView(compiler.compile() ) );
++			std::string vpxSource = compiler.compile();
++			if (es && 'f' == _options.shaderType && vpxIsMaterialShader(_options.outputFilePath) )
++			{
++				vpxRelaxPrecision(vpxSource);
++			}
++			compiledSource.set(toStringView(vpxSource) );
+ 
+ 			bx::StringView source = compiledSource.getView();
+ 

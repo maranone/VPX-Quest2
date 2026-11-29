@@ -1,0 +1,3772 @@
+diff --git a/apps/android/app/build.gradle.kts b/apps/android/app/build.gradle.kts
+index 969a48e..e278c64 100644
+--- a/apps/android/app/build.gradle.kts
++++ b/apps/android/app/build.gradle.kts
+@@ -38,6 +38,8 @@ val versionFilename: String by lazy {
+ 
+ val repoDir: File = rootProject.projectDir.parentFile.parentFile
+ 
++val portableBundleDir: String? = project.providers.gradleProperty("portableBundle").orNull?.takeIf { it.isNotBlank() }
++
+ tasks {
+     val copyLibs by
+         registering(Copy::class) {
+@@ -47,11 +49,18 @@ tasks {
+             into(destinationDir)
+         }
+ 
++    // Built-in template/example tables (~40 MB). Only shipped in the mobile flavor: the Quest build ships with
++    // no tables and reads them from /sdcard/vpx instead.
++    val tableTemplates = listOf("blankTable.vpz/**", "exampleTable.vpz/**", "lightSeqTable.vpz/**", "strippedTable.vpz/**")
++
+     val copyAssets by
+         registering(Copy::class) {
+             val destinationDir = file("$projectDir/src/main/assets")
+             doFirst { destinationDir.listFiles()?.forEach { it.deleteRecursively() } }
+-            from(repoDir.resolve("src/assets")) { into("assets") }
++            from(repoDir.resolve("src/assets")) {
++                into("assets")
++                exclude(tableTemplates)
++            }
+             from(repoDir.resolve("src/scripts")) { into("scripts") }
+             from(repoDir.resolve("plugins/nixie/layouts")) { into("plugins/nixie/layouts") }
+             from(repoDir.resolve("plugins/flexdmd/assets")) { into("plugins/flexdmd/assets") }
+@@ -59,7 +68,18 @@ tasks {
+             into(destinationDir)
+         }
+ 
+-    preBuild { dependsOn(copyLibs, copyAssets) }
++    val copyMobileTableTemplates by
++        registering(Copy::class) {
++            val destinationDir = file("$projectDir/src/mobile/assets")
++            doFirst { destinationDir.listFiles()?.forEach { it.deleteRecursively() } }
++            from(repoDir.resolve("src/assets")) {
++                into("assets")
++                include(tableTemplates)
++            }
++            into(destinationDir)
++        }
++
++    preBuild { dependsOn(copyLibs, copyAssets, copyMobileTableTemplates) }
+ }
+ 
+ android {
+@@ -83,6 +103,10 @@ android {
+         create("quest") {
+             dimension = "platform"
+             buildConfigField("boolean", "IS_QUEST", "true")
++            if (project.providers.gradleProperty("questGlesTest").orNull == "true") {
++                applicationIdSuffix = ".gles"
++                resValue("string", "app_name", "Visual Pinball X GLES Test")
++            }
+         }
+         create("mobile") {
+             dimension = "platform"
+@@ -104,12 +128,20 @@ android {
+             isMinifyEnabled = true
+             isShrinkResources = true
+             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+-            signingConfig = signingConfigs.getByName("release")
++            signingConfig =
++                if (System.getenv("ANDROID_KEYSTORE_PASSWORD") != null && file("$projectDir/vpinball.jks").exists())
++                    signingConfigs.getByName("release")
++                else signingConfigs.getByName("debug") // local fallback when no release keystore
+         }
+     }
+ 
+     sourceSets { named("main") { jniLibs.srcDir("src/main/jniLibs") } }
+ 
++    // Portable Quest build: -PportableBundle=<dir> where <dir>/bundle/{tables,roms,nvram} holds the content
++    // unpacked into /sdcard/vpx on first launch (see BundleInstaller.kt)
++    portableBundleDir?.let { dir -> sourceSets { named("quest") { assets.srcDir(dir) } } }
++    androidResources { noCompress += listOf("zip", "vpx") }
++
+     compileOptions {
+         sourceCompatibility = JavaVersion.VERSION_17
+         targetCompatibility = JavaVersion.VERSION_17
+@@ -117,11 +149,12 @@ android {
+     buildFeatures {
+         buildConfig = true
+         compose = true
++        resValues = project.providers.gradleProperty("questGlesTest").orNull == "true"
+     }
+     packaging { resources { excludes += "/META-INF/{AL2.0,LGPL2.1}" } }
+ }
+ 
+-base { archivesName.set("VPinballX_BGFX-$versionFilename") }
++base { archivesName.set("VPinballX_BGFX-$versionFilename" + if (portableBundleDir != null) "-portable" else "") }
+ 
+ ktfmt {
+     kotlinLangStyle()
+diff --git a/apps/android/app/src/main/java/org/vpinball/app/BundleInstaller.kt b/apps/android/app/src/main/java/org/vpinball/app/BundleInstaller.kt
+new file mode 100644
+index 0000000..e275e26
+--- /dev/null
++++ b/apps/android/app/src/main/java/org/vpinball/app/BundleInstaller.kt
+@@ -0,0 +1,74 @@
++package org.vpinball.app
++
++import android.content.Context
++import java.io.File
++import java.util.concurrent.atomic.AtomicBoolean
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.withContext
++import org.vpinball.app.jni.VPinballLogLevel
++import org.vpinball.app.util.FileUtils
++
++/**
++ * "Portable" Quest build: tables, ROMs and nvram shipped inside the APK under assets/bundle/{tables,roms,nvram}.
++ * On first launch (once all files access is granted) they are unpacked into /sdcard/vpx, the same layout the
++ * regular build reads (tables at the root, PinMAME files in roms/ and nvram/). Regular builds have no bundle.
++ */
++object BundleInstaller {
++    const val ASSET_DIR = "bundle"
++
++    private val running = AtomicBoolean(false)
++
++    private fun marker(context: Context) = File(context.filesDir, "bundle_installed_${BuildConfig.VERSION_CODE}")
++
++    fun hasBundle(context: Context): Boolean = runCatching { !context.assets.list(ASSET_DIR).isNullOrEmpty() }.getOrDefault(false)
++
++    fun needsInstall(context: Context): Boolean = ExternalStorage.isEnabled() && hasBundle(context) && !marker(context).exists()
++
++    /** Returns true if something was installed. Safe to call repeatedly; only one install runs at a time. */
++    suspend fun installIfNeeded(context: Context, onProgress: (Int, String) -> Unit): Boolean {
++        if (!needsInstall(context) || !running.compareAndSet(false, true)) return false
++        try {
++            return withContext(Dispatchers.IO) {
++                val assets = context.assets
++                val root = ExternalStorage.rootDir
++                ExternalStorage.ensureRootDir()
++
++                // (asset path, destination, overwrite-if-different)
++                val jobs = mutableListOf<Triple<String, File, Boolean>>()
++                fun add(sub: String, dest: File, overwrite: Boolean) {
++                    val files = runCatching { assets.list("$ASSET_DIR/$sub") }.getOrNull() ?: return
++                    dest.mkdirs()
++                    files.forEach { jobs += Triple("$ASSET_DIR/$sub/$it", File(dest, it), overwrite) }
++                }
++                add("tables", root, true)
++                add("roms", File(root, "roms"), true)
++                add("nvram", File(root, "nvram"), false) // never overwrite saved high scores / settings
++
++                var failed = 0
++                jobs.forEachIndexed { index, (src, dst, overwrite) ->
++                    val label = "Installing ${dst.nameWithoutExtension.removeSuffix("_quest")} (${index + 1}/${jobs.size})"
++                    onProgress((index * 100) / jobs.size, label)
++                    runCatching {
++                        val size = runCatching { assets.openFd(src).use { it.length } }.getOrDefault(-1L)
++                        if (dst.exists() && (!overwrite || size < 0 || dst.length() == size)) return@runCatching
++                        val tmp = File(dst.parentFile, dst.name + ".part")
++                        assets.open(src).use { FileUtils.copyFile(it, tmp) }
++                        if (dst.exists()) dst.delete()
++                        if (!tmp.renameTo(dst)) throw IllegalStateException("rename failed")
++                    }
++                        .onFailure {
++                            failed++
++                            VPinballManager.log(VPinballLogLevel.ERROR, "Bundle: unable to install $src - ${it.message}")
++                        }
++                }
++
++                if (failed == 0) marker(context).writeText("ok")
++                VPinballManager.log(VPinballLogLevel.INFO, "Bundle: installed ${jobs.size - failed}/${jobs.size} files into ${root.absolutePath}")
++                onProgress(100, "Complete")
++                true
++            }
++        } finally {
++            running.set(false)
++        }
++    }
++}
+diff --git a/apps/android/app/src/main/java/org/vpinball/app/ExternalStorage.kt b/apps/android/app/src/main/java/org/vpinball/app/ExternalStorage.kt
+new file mode 100644
+index 0000000..7d2e895
+--- /dev/null
++++ b/apps/android/app/src/main/java/org/vpinball/app/ExternalStorage.kt
+@@ -0,0 +1,70 @@
++package org.vpinball.app
++
++import android.app.Activity
++import android.content.Intent
++import android.net.Uri
++import android.os.Environment
++import android.provider.Settings
++import java.io.File
++import org.vpinball.app.jni.VPinballLogLevel
++
++/**
++ * Quest: tables live in a plain shared folder (/sdcard/vpx) so they can be copied over USB / ADB / SideQuest
++ * without importing. Requires the "All files access" permission (MANAGE_EXTERNAL_STORAGE), which on Quest is
++ * granted through the native system permission panel.
++ */
++object ExternalStorage {
++    const val FOLDER_NAME = "vpx"
++
++    private var requestedThisSession = false
++
++    val rootDir: File
++        get() = File(Environment.getExternalStorageDirectory(), FOLDER_NAME)
++
++    val rootPath: String
++        get() = rootDir.absolutePath
++
++    /** True when the app should read tables from /sdcard/vpx (Quest build with all files access granted). */
++    fun isEnabled(): Boolean = BuildConfig.IS_QUEST && hasPermission()
++
++    fun hasPermission(): Boolean = Environment.isExternalStorageManager()
++
++    /** Creates /sdcard/vpx if needed. Returns true if the folder is usable. */
++    fun ensureRootDir(): Boolean {
++        return try {
++            val dir = rootDir
++            if (!dir.exists() && !dir.mkdirs()) {
++                VPinballManager.log(VPinballLogLevel.ERROR, "Unable to create tables folder: ${dir.absolutePath}")
++                return false
++            }
++            dir.isDirectory && dir.canRead()
++        } catch (e: Exception) {
++            VPinballManager.log(VPinballLogLevel.ERROR, "Error preparing tables folder: ${e.message}")
++            false
++        }
++    }
++
++    /**
++     * Opens the system "All files access" panel for this app if the permission is missing.
++     * Only asks once per app session so declining doesn't trap the user in a loop.
++     * Returns true if a request was shown.
++     */
++    fun requestPermissionIfNeeded(activity: Activity): Boolean {
++        if (!BuildConfig.IS_QUEST || hasPermission() || requestedThisSession) return false
++        requestedThisSession = true
++
++        val appIntent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:${activity.packageName}"))
++        return try {
++            activity.startActivity(appIntent)
++            true
++        } catch (_: Exception) {
++            try {
++                activity.startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
++                true
++            } catch (e: Exception) {
++                VPinballManager.log(VPinballLogLevel.ERROR, "Unable to open all files access settings: ${e.message}")
++                false
++            }
++        }
++    }
++}
+diff --git a/apps/android/app/src/main/java/org/vpinball/app/Table.kt b/apps/android/app/src/main/java/org/vpinball/app/Table.kt
+index 6615de7..b1034d4 100644
+--- a/apps/android/app/src/main/java/org/vpinball/app/Table.kt
++++ b/apps/android/app/src/main/java/org/vpinball/app/Table.kt
+@@ -49,10 +49,14 @@ data class Table(
+             }
+         }
+ 
++    val isZipped: Boolean
++        get() = ZipTables.isZipTablePath(path)
++
+     val iniPath: String
+         get() {
+             val tablesPath = VPinballManager.getPath(VPinballPath.TABLES)
+-            val iniRelativePath = path.substringBeforeLast('.') + ".ini"
++            // Zipped tables keep their settings next to the zip, named after the .vpx
++            val iniRelativePath = if (isZipped) ZipTables.sidecarPath(path, ".ini") else path.substringBeforeLast('.') + ".ini"
+             return if (SAFFileSystem.isUsingSAF()) {
+                 "$tablesPath/$iniRelativePath"
+             } else {
+diff --git a/apps/android/app/src/main/java/org/vpinball/app/TableFileOperations.kt b/apps/android/app/src/main/java/org/vpinball/app/TableFileOperations.kt
+index e8ee000..d8ed066 100644
+--- a/apps/android/app/src/main/java/org/vpinball/app/TableFileOperations.kt
++++ b/apps/android/app/src/main/java/org/vpinball/app/TableFileOperations.kt
+@@ -21,6 +21,8 @@ class TableFileOperations(private val getTablesPath: () -> String) {
+     fun exists(path: String): Boolean =
+         if (SAFFileSystem.isSAFPath(path)) {
+             SAFFileSystem.exists(toRelativePath(path))
++        } else if (ZipTables.isZipTablePath(path)) {
++            ZipTables.entryExists(path)
+         } else {
+             File(path).exists()
+         }
+@@ -167,6 +169,9 @@ class TableFileOperations(private val getTablesPath: () -> String) {
+                 .forEach { file ->
+                     if (file.isFile && isTableFileName(file.name)) {
+                         tables.add(file.absolutePath)
++                    } else if (file.isFile && ZipTables.isZipFileName(file.name)) {
++                        // Zipped tables: one entry per .vpx inside the zip, played from a temporary extraction
++                        ZipTables.listVpxEntries(file).forEach { entry -> tables.add(ZipTables.makePath(file.absolutePath, entry)) }
+                     }
+                 }
+         } catch (e: Exception) {
+diff --git a/apps/android/app/src/main/java/org/vpinball/app/TableManager.kt b/apps/android/app/src/main/java/org/vpinball/app/TableManager.kt
+index 3858623..1b40baf 100644
+--- a/apps/android/app/src/main/java/org/vpinball/app/TableManager.kt
++++ b/apps/android/app/src/main/java/org/vpinball/app/TableManager.kt
+@@ -34,8 +34,14 @@ class TableManager(private val context: Context) {
+     private var stagedFiles: Map<String, Pair<Long, Long>> = emptyMap()
+     private val fileOps = TableFileOperations { tablesPath }
+ 
++    /** Temporary extraction folder for zipped tables (deleted when the player exits, and on startup). */
++    private val zipStagingRoot: File
++        get() = File(context.cacheDir, "zip-tables")
++
+     init {
+         loadPaths()
++        // Remove leftovers from a previous session that didn't exit cleanly
++        zipStagingRoot.takeIf { it.exists() }?.deleteRecursively()
+     }
+ 
+     suspend fun refresh(onProgress: ((Int, String) -> Unit)? = null) {
+@@ -48,6 +54,10 @@ class TableManager(private val context: Context) {
+     suspend fun reloadTableImage(staleTable: Table): Table? {
+         return withContext(Dispatchers.IO) {
+             val table = currentTable(staleTable)
++            if (table.isZipped) {
++                val image = ensureZipThumbnail(table.path)
++                return@withContext if (image != table.image) updateTable(table) { it.copy(image = image) } else table
++            }
+             val tableDir = File(table.path).parent ?: return@withContext null
+             val stem = File(table.path).nameWithoutExtension
+ 
+@@ -198,7 +208,7 @@ class TableManager(private val context: Context) {
+ 
+     fun resetTableIni(table: Table): Boolean {
+         loadPaths()
+-        val iniRelativePath = table.path.substringBeforeLast('.') + ".ini"
++        val iniRelativePath = if (table.isZipped) ZipTables.sidecarPath(table.path, ".ini") else table.path.substringBeforeLast('.') + ".ini"
+         val iniFullPath = buildPath(iniRelativePath)
+         return fileOps.delete(iniFullPath)
+     }
+@@ -216,8 +226,16 @@ class TableManager(private val context: Context) {
+ 
+         requiresStaging = safPath.isNotEmpty()
+ 
++        val useExternalFolder = safPath.isEmpty() && ExternalStorage.isEnabled()
++        if (useExternalFolder) {
++            ExternalStorage.ensureRootDir()
++        }
++
+         tablesJSONPath =
+-            if (safPath.isEmpty()) {
++            if (useExternalFolder) {
++                // Keep the index next to the tables so it matches what's on /sdcard/vpx
++                File(ExternalStorage.rootDir, "tables.json").absolutePath
++            } else if (safPath.isEmpty()) {
+                 File(VPinballManager.getPath(VPinballPath.PREFERENCES), "tables.json").absolutePath
+             } else {
+                 "${tablesPath}tables.json"
+@@ -316,7 +334,12 @@ class TableManager(private val context: Context) {
+         onProgress?.invoke(50, "Scanning for images...")
+ 
+         loadedTables.forEachIndexed { index, table ->
+-            if (table.image.isEmpty()) {
++            if (table.image.isEmpty() && table.isZipped) {
++                val image = ensureZipThumbnail(table.path)
++                if (image.isNotEmpty()) {
++                    loadedTables[index] = table.copy(image = image, modifiedAt = System.currentTimeMillis() / 1000)
++                }
++            } else if (table.image.isEmpty()) {
+                 val tableDir = File(table.path).parent ?: ""
+                 val stem = File(table.path).nameWithoutExtension
+ 
+@@ -385,9 +408,16 @@ class TableManager(private val context: Context) {
+ 
+     private fun createTable(path: String): Table {
+         val relativePath = relativePath(path, tablesPath)
++        val now = System.currentTimeMillis() / 1000
++
++        if (ZipTables.isZipTablePath(relativePath)) {
++            val stem = ZipTables.entryStem(relativePath)
++            val image = ensureZipThumbnail(relativePath)
++            return Table(uuid = generateUUID(), name = stem.replace("_", " "), path = relativePath, image = image, createdAt = now, modifiedAt = now)
++        }
++
+         val stem = File(relativePath).nameWithoutExtension
+         val parentPath = File(relativePath).parent ?: ""
+-        val now = System.currentTimeMillis() / 1000
+ 
+         val imageBasePath = if (parentPath.isNotEmpty()) "$parentPath/$stem" else stem
+         val image =
+@@ -400,6 +430,29 @@ class TableManager(private val context: Context) {
+         return Table(uuid = generateUUID(), name = stem.replace("_", " "), path = relativePath, image = image, createdAt = now, modifiedAt = now)
+     }
+ 
++    /**
++     * Returns the (relative) thumbnail of a zipped table, extracting the screenshot from the zip next to it on
++     * first use (only the image entry is read, the table itself stays zipped). Returns "" if none is available.
++     */
++    private fun ensureZipThumbnail(tablePath: String): String {
++        for (ext in listOf(".png", ".jpg")) {
++            val rel = ZipTables.sidecarPath(tablePath, ext)
++            if (File(buildPath(rel)).isFile) return rel
++        }
++
++        val (zipRel, entry) = ZipTables.split(tablePath)
++        val zipFile = File(buildPath(zipRel))
++        val imageEntry = ZipTables.findImageEntry(zipFile, entry) ?: return ""
++        val ext = if (imageEntry.endsWith(".png", ignoreCase = true)) ".png" else ".jpg"
++        val rel = ZipTables.sidecarPath(tablePath, ext)
++        return if (ZipTables.extractEntry(zipFile, imageEntry, File(buildPath(rel)))) {
++            VPinballManager.log(VPinballLogLevel.INFO, "Extracted thumbnail '$imageEntry' from ${zipFile.name}")
++            rel
++        } else {
++            ""
++        }
++    }
++
+     private fun generateUUID(): String {
+         var uuid = UUID.randomUUID().toString().lowercase()
+         while (_tables.value.any { it.uuid == uuid }) {
+@@ -581,6 +634,17 @@ class TableManager(private val context: Context) {
+     }
+ 
+     private fun performDelete(table: Table, onProgress: ((Int, String) -> Unit)? = null): Boolean {
++        if (table.isZipped) {
++            // Delete the zip and its sidecars; every table entry of that zip goes away with it
++            val zipRel = ZipTables.split(table.path).first
++            val zipTables = _tables.value.filter { it.isZipped && ZipTables.split(it.path).first == zipRel }
++            if (!fileOps.delete(buildPath(zipRel), onProgress)) return false
++            zipTables.forEach { t -> listOf(".png", ".jpg", ".ini").forEach { ext -> File(buildPath(ZipTables.sidecarPath(t.path, ext))).delete() } }
++            _tables.value = _tables.value.filter { t -> zipTables.none { it.uuid == t.uuid } }
++            saveTables()
++            return true
++        }
++
+         val tablePath = buildPath(table.path)
+         val tableDir = File(table.path).parent?.let { buildPath(it) } ?: return false
+ 
+@@ -643,7 +707,9 @@ class TableManager(private val context: Context) {
+             }
+ 
+             val baseName = File(table.path).nameWithoutExtension
+-            val destPath = buildPath("${File(table.path).parent}/$baseName.jpg")
++            val destPath =
++                if (table.isZipped) buildPath(ZipTables.sidecarPath(table.path, ".jpg"))
++                else buildPath("${File(table.path).parent}/$baseName.jpg")
+ 
+             if (!fileOps.copy(imagePath, destPath)) {
+                 return null
+@@ -730,6 +796,10 @@ class TableManager(private val context: Context) {
+     private fun performStage(table: Table, onProgress: ((Int, String) -> Unit)? = null): String? {
+         if (table.path.isEmpty()) return null
+ 
++        if (table.isZipped) {
++            return performStageZip(table, onProgress)
++        }
++
+         if (requiresStaging) {
+             return performStageToCache(table, onProgress)
+         }
+@@ -841,12 +911,68 @@ class TableManager(private val context: Context) {
+         return File(stagingDir, fileName).absolutePath
+     }
+ 
++    /** Unzips a zipped table into a temporary folder and returns the path of the extracted .vpx. */
++    private fun performStageZip(table: Table, onProgress: ((Int, String) -> Unit)?): String? {
++        val (zipRel, entry) = ZipTables.split(table.path)
++        val zipFile = File(buildPath(zipRel))
++        if (!zipFile.isFile) {
++            VPinballManager.log(VPinballLogLevel.ERROR, "Zip not found: ${zipFile.absolutePath}")
++            return null
++        }
++
++        // Only one zipped table is extracted at a time
++        zipStagingRoot.deleteRecursively()
++        val stageDir = File(zipStagingRoot, sanitizeName(zipFile.nameWithoutExtension))
++
++        onProgress?.invoke(0, "Unzipping table...")
++        val ok = ZipTables.extractAll(zipFile, stageDir) { progress -> onProgress?.invoke(progress * 95 / 100, "Unzipping table... $progress%") }
++        val vpx = File(stageDir, entry)
++        if (!ok || !vpx.isFile) {
++            VPinballManager.log(VPinballLogLevel.ERROR, "Failed to unzip table ${zipFile.name}")
++            stageDir.deleteRecursively()
++            return null
++        }
++
++        // Restore the per-table settings saved next to the zip
++        val sidecarIni = File(buildPath(ZipTables.sidecarPath(table.path, ".ini")))
++        if (sidecarIni.isFile) {
++            sidecarIni.copyTo(File(vpx.parentFile, "${vpx.nameWithoutExtension}.ini"), overwrite = true)
++        }
++
++        onProgress?.invoke(100, "Ready")
++        loadedTable = table
++        loadedTableWorkingDir = stageDir.absolutePath
++        VPinballManager.log(VPinballLogLevel.INFO, "Unzipped ${zipFile.name} to ${stageDir.absolutePath}")
++        return vpx.absolutePath
++    }
++
++    /** Saves the per-table settings next to the zip, then deletes the temporary extraction. */
++    private fun performCleanupZip(table: Table, onProgress: ((Int, String) -> Unit)?) {
++        val stageDir = File(loadedTableWorkingDir)
++        onProgress?.invoke(10, "Cleaning up...")
++        try {
++            val vpx = File(stageDir, ZipTables.split(table.path).second)
++            val stagedIni = File(vpx.parentFile, "${vpx.nameWithoutExtension}.ini")
++            if (stagedIni.isFile) {
++                stagedIni.copyTo(File(buildPath(ZipTables.sidecarPath(table.path, ".ini"))), overwrite = true)
++            }
++        } catch (e: Exception) {
++            VPinballManager.log(VPinballLogLevel.WARN, "Failed to save table settings: ${e.message}")
++        }
++        if (!stageDir.deleteRecursively()) {
++            VPinballManager.log(VPinballLogLevel.WARN, "Failed to delete temporary table files: ${stageDir.absolutePath}")
++        }
++        onProgress?.invoke(100, "Complete")
++    }
++
+     private fun performCleanup(table: Table, onProgress: ((Int, String) -> Unit)? = null) {
+         if (loadedTable?.uuid != table.uuid) {
+             return
+         }
+ 
+-        if (requiresStaging && loadedTableWorkingDir.isNotEmpty()) {
++        if (table.isZipped && loadedTableWorkingDir.isNotEmpty()) {
++            performCleanupZip(table, onProgress)
++        } else if (requiresStaging && loadedTableWorkingDir.isNotEmpty()) {
+             onProgress?.invoke(10, "Saving changes...")
+             val tableDir = File(table.path).parent ?: ""
+             val stagingDir = File(loadedTableWorkingDir)
+@@ -894,6 +1020,7 @@ class TableManager(private val context: Context) {
+     }
+ 
+     private fun performExtractScript(table: Table, onProgress: ((Int, String) -> Unit)? = null): Boolean {
++        if (table.isZipped) return false
+         val tableDir = File(table.path).parent ?: return false
+         val baseName = File(table.path).nameWithoutExtension
+         val scriptPath = buildPath("$tableDir/$baseName.vbs")
+diff --git a/apps/android/app/src/main/java/org/vpinball/app/VPinballActivity.kt b/apps/android/app/src/main/java/org/vpinball/app/VPinballActivity.kt
+index d04d6b5..587de87 100644
+--- a/apps/android/app/src/main/java/org/vpinball/app/VPinballActivity.kt
++++ b/apps/android/app/src/main/java/org/vpinball/app/VPinballActivity.kt
+@@ -47,6 +47,43 @@ class VPinballActivity : ComponentActivity() {
+         handleIntent(intent)
+     }
+ 
++    private var hadStoragePermission: Boolean? = null
++
++    override fun onResume() {
++        super.onResume()
++        if (!BuildConfig.IS_QUEST) return
++
++        val granted = ExternalStorage.hasPermission()
++        if (!granted) {
++            // Shows the native Quest "All files access" panel (once per session)
++            ExternalStorage.requestPermissionIfNeeded(this)
++        } else if (hadStoragePermission == false) {
++            // Permission was just granted: switch the table list over to /sdcard/vpx
++            ExternalStorage.ensureRootDir()
++            VPinballManager.whenReady { LandingScreenViewModel.triggerRefresh() }
++        } else {
++            ExternalStorage.ensureRootDir()
++        }
++        hadStoragePermission = granted
++        if (granted) installBundleIfNeeded()
++    }
++
++    /** Portable build: unpack the tables/ROMs/nvram shipped in the APK into /sdcard/vpx (first launch only). */
++    private fun installBundleIfNeeded() {
++        if (!BundleInstaller.needsInstall(this)) return
++        VPinballManager.whenReady {
++            lifecycleScope.launch {
++                viewModel.showHUD("Installing bundled tables...")
++                val installed =
++                    BundleInstaller.installIfNeeded(applicationContext) { progress, status ->
++                        lifecycleScope.launch { viewModel.updateHUD(progress, status) }
++                    }
++                viewModel.hideHUD()
++                if (installed) LandingScreenViewModel.triggerRefresh()
++            }
++        }
++    }
++
+     override fun onDestroy() {
+         VPinballManager.setMainActivity(null)
+         super.onDestroy()
+diff --git a/apps/android/app/src/main/java/org/vpinball/app/VPinballManager.kt b/apps/android/app/src/main/java/org/vpinball/app/VPinballManager.kt
+index c51f778..b35c68a 100644
+--- a/apps/android/app/src/main/java/org/vpinball/app/VPinballManager.kt
++++ b/apps/android/app/src/main/java/org/vpinball/app/VPinballManager.kt
+@@ -86,7 +86,14 @@ object VPinballManager : KoinComponent {
+             when (event) {
+                 VPinballEvent.INIT_COMPLETE -> {
+                     CoroutineScope(Dispatchers.IO).launch {
+-                        runCatching { FileUtils.copyAssets(context.assets, "", File(vpinballJNI.VPinballGetPath(VPinballPath.ROOT.value))) }
++                        runCatching {
++                            if (loadValue(VPinballSettingsSection.PLUGIN_PINMAME, "PinMAMEPath", "").isEmpty()) {
++                                saveValue(VPinballSettingsSection.PLUGIN_PINMAME, "PinMAMEPath", "/sdcard/vpx")
++                            }
++                            // Quest performance defaults live in the native code: reflection quality "Balls Only" on mobile
++                            // (Settings_properties.inl), 90% render scale and 72 Hz in VR (VRDevice constructor)
++                        }
++                        runCatching { FileUtils.copyAssets(context.assets, "", File(vpinballJNI.VPinballGetPath(VPinballPath.ROOT.value)), skip = setOf(BundleInstaller.ASSET_DIR)) }
+ 
+                         synchronized(initLock) {
+                             initState = InitState.INITIALIZED
+@@ -287,19 +294,30 @@ object VPinballManager : KoinComponent {
+             }
+ 
+             pendingTablePath = tablePath
+-            activity.startActivity(Intent(activity, VPinballPlayerActivity::class.java))
++            activity.startActivity(
++                Intent(activity, VPinballPlayerActivity::class.java).apply {
++                    putExtra(VPinballPlayerActivity.EXTRA_TABLE_PATH, tablePath)
++                    putExtra(VPinballPlayerActivity.EXTRA_TABLE_UUID, table.uuid)
++                }
++            )
+             @Suppress("DEPRECATION") activity.overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out)
+         }
+     }
+ 
+-    fun startPlayer() {
+-        val tablePath = pendingTablePath
+-        if (model?.activeTable == null || tablePath == null) {
++    fun startPlayer(fallbackTablePath: String? = null) {
++        // The in-memory staged path can be lost when the Quest recreates the player activity during the
++        // immersive (VR) transition, so fall back to the path passed through the launching Intent.
++        val tablePath = pendingTablePath ?: fallbackTablePath
++        if (tablePath == null) {
+             log(VPinballLogLevel.ERROR, "No table staged for playback")
+             return
+         }
++        if (model?.activeTable == null) {
++            log(VPinballLogLevel.WARN, "No active table in view model, starting player from intent path: $tablePath")
++        }
+ 
+         pendingTablePath = null
++        log(VPinballLogLevel.INFO, "Starting player with table: $tablePath")
+         vpinballJNI.VPinballPlay(tablePath)
+     }
+ 
+@@ -321,5 +339,11 @@ object VPinballManager : KoinComponent {
+         }
+     }
+ 
+-    fun getPath(pathType: VPinballPath): String = vpinballJNI.VPinballGetPath(pathType.value)
++    fun getPath(pathType: VPinballPath): String {
++        // Quest: when all files access is granted (and no SAF folder was picked), tables live in /sdcard/vpx
++        if (pathType == VPinballPath.TABLES && ExternalStorage.isEnabled() && !SAFFileSystem.isUsingSAF()) {
++            return ExternalStorage.rootPath
++        }
++        return vpinballJNI.VPinballGetPath(pathType.value)
++    }
+ }
+diff --git a/apps/android/app/src/main/java/org/vpinball/app/VPinballPlayerActivity.kt b/apps/android/app/src/main/java/org/vpinball/app/VPinballPlayerActivity.kt
+index a416380..27f20c0 100644
+--- a/apps/android/app/src/main/java/org/vpinball/app/VPinballPlayerActivity.kt
++++ b/apps/android/app/src/main/java/org/vpinball/app/VPinballPlayerActivity.kt
+@@ -17,6 +17,7 @@ import kotlinx.coroutines.CoroutineScope
+ import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.delay
+ import kotlinx.coroutines.launch
++import kotlinx.coroutines.withContext
+ import org.libsdl.app.SDLActivity
+ import org.vpinball.app.ui.screens.loading.LoadingScreen
+ import org.vpinball.app.ui.theme.VPinballTheme
+@@ -38,7 +39,8 @@ class VPinballPlayerActivity : SDLActivity(), LifecycleOwner, SavedStateRegistry
+         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
+ 
+         if (BuildConfig.IS_QUEST) {
+-            VPinballManager.vpinballJNI.VPinballInitOpenXR(this)
++            val xrInitResult = VPinballManager.vpinballJNI.VPinballInitOpenXR(this)
++            android.util.Log.i("VPinballXR", "VPinballInitOpenXR returned: $xrInitResult")
+         }
+ 
+         VPinballManager.setPlayerActivity(this)
+@@ -63,12 +65,23 @@ class VPinballPlayerActivity : SDLActivity(), LifecycleOwner, SavedStateRegistry
+         addContentView(overlay, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+         loadingOverlay = overlay
+ 
++        // Read the table path from the Intent: it survives the activity being recreated by the Quest
++        // immersive transition, unlike the in-memory staged path in VPinballManager.
++        val intentTablePath = intent?.getStringExtra(EXTRA_TABLE_PATH)
+         CoroutineScope(Dispatchers.IO).launch {
+             delay(2000)
+-            VPinballManager.startPlayer()
++            withContext(Dispatchers.Main) {
++                hideLoadingOverlay()
++            }
++            VPinballManager.startPlayer(intentTablePath)
+         }
+     }
+ 
++    companion object {
++        const val EXTRA_TABLE_PATH = "org.vpinball.app.EXTRA_TABLE_PATH"
++        const val EXTRA_TABLE_UUID = "org.vpinball.app.EXTRA_TABLE_UUID"
++    }
++
+     fun hideLoadingOverlay() {
+         loadingOverlay?.let { overlay ->
+             (overlay.parent as? ViewGroup)?.removeView(overlay)
+@@ -104,7 +117,7 @@ class VPinballPlayerActivity : SDLActivity(), LifecycleOwner, SavedStateRegistry
+ 
+     override fun onWindowFocusChanged(hasFocus: Boolean) {
+         super.onWindowFocusChanged(hasFocus)
+-        if (hasFocus) {
++        if (hasFocus && mSurface != null) {
+             setWindowStyle(true)
+         }
+     }
+diff --git a/apps/android/app/src/main/java/org/vpinball/app/ZipTables.kt b/apps/android/app/src/main/java/org/vpinball/app/ZipTables.kt
+new file mode 100644
+index 0000000..585f35d
+--- /dev/null
++++ b/apps/android/app/src/main/java/org/vpinball/app/ZipTables.kt
+@@ -0,0 +1,168 @@
++package org.vpinball.app
++
++import android.os.StatFs
++import java.io.File
++import java.io.FileOutputStream
++import java.nio.charset.Charset
++import java.util.zip.ZipEntry
++import java.util.zip.ZipFile
++import org.vpinball.app.jni.VPinballLogLevel
++
++/**
++ * Support for tables kept zipped in the tables folder (e.g. /sdcard/vpx/MyTable.zip).
++ *
++ * A zipped table is referenced by a path of the form "<relative zip path>!/<vpx entry inside the zip>",
++ * e.g. "Humpty Dumpty.zip!/Humpty Dumpty v3.0.vpx". Files that belong to the table but must outlive the
++ * temporary extraction (thumbnail, per-table .ini settings) are stored as "sidecars" next to the zip, named
++ * after the .vpx entry (e.g. "Humpty Dumpty v3.0.png", "Humpty Dumpty v3.0.ini").
++ *
++ * The table is extracted to a temporary folder when played, and the folder is deleted when the player exits.
++ */
++object ZipTables {
++    private const val ZIP_MARKER = ".zip!/"
++    private val IMAGE_EXTENSIONS = setOf("png", "jpg", "jpeg")
++    private const val SPACE_MARGIN_BYTES = 64L * 1024 * 1024
++
++    fun isZipFileName(name: String): Boolean = name.substringAfterLast('.', "").equals("zip", ignoreCase = true)
++
++    fun isZipTablePath(path: String): Boolean = path.lowercase().contains(ZIP_MARKER)
++
++    /** Splits "<zip>!/<entry>" into (zip path, entry name). */
++    fun split(path: String): Pair<String, String> {
++        val index = path.lowercase().indexOf(ZIP_MARKER)
++        require(index >= 0) { "Not a zip table path: $path" }
++        val zipPath = path.substring(0, index + 4)
++        val entry = path.substring(index + ZIP_MARKER.length)
++        return zipPath to entry
++    }
++
++    fun makePath(zipPath: String, entry: String): String = "$zipPath!/$entry"
++
++    /** Display name / sidecar base name of a zipped table: the .vpx file name without extension. */
++    fun entryStem(path: String): String = File(split(path).second).nameWithoutExtension
++
++    /** Path (same base as the zip path, relative or absolute) of a sidecar file stored next to the zip. */
++    fun sidecarPath(path: String, extension: String): String {
++        val (zipPath, _) = split(path)
++        val name = entryStem(path) + extension
++        val parent = File(zipPath).parent
++        return if (parent.isNullOrEmpty()) name else "$parent/$name"
++    }
++
++    private fun isIgnoredEntry(entry: ZipEntry): Boolean {
++        val name = entry.name
++        return entry.isDirectory || name.startsWith("__MACOSX/") || File(name).name.startsWith("._")
++    }
++
++    /** Opens a zip, retrying with the legacy DOS code page used by many Windows zip tools. */
++    fun <T> withZip(file: File, block: (ZipFile) -> T): T? {
++        for (charset in listOf(Charsets.UTF_8, Charset.forName("Cp437"))) {
++            try {
++                return ZipFile(file, charset).use { block(it) }
++            } catch (_: IllegalArgumentException) {
++                // Malformed entry names for this charset, try the next one
++            } catch (e: Exception) {
++                VPinballManager.log(VPinballLogLevel.ERROR, "Unable to read zip ${file.name}: ${e.message}")
++                return null
++            }
++        }
++        return null
++    }
++
++    /** Names of the .vpx entries found in the zip. */
++    fun listVpxEntries(file: File): List<String> =
++        withZip(file) { zip ->
++            zip.entries().asSequence().filter { !isIgnoredEntry(it) && it.name.endsWith(".vpx", ignoreCase = true) }.map { it.name }.toList()
++        } ?: emptyList()
++
++    fun entryExists(absolutePath: String): Boolean {
++        val (zipPath, entry) = split(absolutePath)
++        val file = File(zipPath)
++        if (!file.isFile) return false
++        return withZip(file) { it.getEntry(entry) != null } ?: false
++    }
++
++    /** Picks the image in the zip most likely to be the table screenshot. */
++    fun findImageEntry(file: File, vpxEntry: String): String? {
++        val vpxStem = File(vpxEntry).nameWithoutExtension.lowercase()
++        return withZip(file) { zip ->
++            zip.entries()
++                .asSequence()
++                .filter { !isIgnoredEntry(it) && it.name.substringAfterLast('.', "").lowercase() in IMAGE_EXTENSIONS }
++                .maxWithOrNull(
++                    compareBy<ZipEntry> { entry ->
++                            val name = File(entry.name).nameWithoutExtension.lowercase()
++                            when {
++                                name == vpxStem -> 4
++                                "screenshot" in name || "screen shot" in name -> 3
++                                "playfield" in name || "table" in name -> 2
++                                "wheel" in name || "logo" in name -> 0
++                                else -> 1
++                            }
++                        }
++                        .thenBy { it.size }
++                )
++                ?.name
++        }
++    }
++
++    /** Extracts a single entry to [dest]. */
++    fun extractEntry(file: File, entryName: String, dest: File): Boolean =
++        withZip(file) { zip ->
++            val entry = zip.getEntry(entryName) ?: return@withZip false
++            dest.parentFile?.mkdirs()
++            val temp = File(dest.parentFile, "${dest.name}.tmp")
++            zip.getInputStream(entry).use { input -> FileOutputStream(temp).use { output -> input.copyTo(output, 256 * 1024) } }
++            temp.renameTo(dest) || (temp.copyTo(dest, overwrite = true).exists() && temp.delete())
++        } ?: false
++
++    /**
++     * Extracts the whole zip into [destDir] (protected against entries escaping the folder).
++     * Reports progress as 0..100 through [onProgress].
++     */
++    fun extractAll(file: File, destDir: File, onProgress: ((Int) -> Unit)? = null): Boolean =
++        withZip(file) { zip ->
++            val entries = zip.entries().asSequence().filter { !isIgnoredEntry(it) }.toList()
++            val totalBytes = entries.sumOf { maxOf(it.size, 0L) }
++
++            destDir.mkdirs()
++            val available = StatFs(destDir.absolutePath).availableBytes
++            if (totalBytes + SPACE_MARGIN_BYTES > available) {
++                VPinballManager.log(
++                    VPinballLogLevel.ERROR,
++                    "Not enough free space to unzip ${file.name}: needs ${totalBytes / (1024 * 1024)} MB, ${available / (1024 * 1024)} MB available",
++                )
++                return@withZip false
++            }
++
++            val canonicalRoot = destDir.canonicalPath + File.separator
++            val buffer = ByteArray(256 * 1024)
++            var written = 0L
++            var lastReported = -1
++
++            for (entry in entries) {
++                val outFile = File(destDir, entry.name)
++                if (!outFile.canonicalPath.startsWith(canonicalRoot)) {
++                    VPinballManager.log(VPinballLogLevel.WARN, "Skipping unsafe zip entry: ${entry.name}")
++                    continue
++                }
++                outFile.parentFile?.mkdirs()
++                zip.getInputStream(entry).use { input ->
++                    FileOutputStream(outFile).use { output ->
++                        while (true) {
++                            val read = input.read(buffer)
++                            if (read < 0) break
++                            output.write(buffer, 0, read)
++                            written += read
++                            val progress = if (totalBytes > 0) ((written * 100) / totalBytes).toInt().coerceIn(0, 100) else 0
++                            if (progress != lastReported) {
++                                lastReported = progress
++                                onProgress?.invoke(progress)
++                            }
++                        }
++                    }
++                }
++            }
++            true
++        } ?: false
++}
+diff --git a/apps/android/app/src/main/java/org/vpinball/app/archive/ArchiveBrowserViewModel.kt b/apps/android/app/src/main/java/org/vpinball/app/archive/ArchiveBrowserViewModel.kt
+new file mode 100644
+index 0000000..b8e1d44
+--- /dev/null
++++ b/apps/android/app/src/main/java/org/vpinball/app/archive/ArchiveBrowserViewModel.kt
+@@ -0,0 +1,285 @@
++package org.vpinball.app.archive
++
++import android.content.Context
++import android.net.Uri
++import androidx.lifecycle.ViewModel
++import androidx.lifecycle.viewModelScope
++import java.io.File
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.flow.MutableStateFlow
++import kotlinx.coroutines.flow.StateFlow
++import kotlinx.coroutines.flow.asStateFlow
++import kotlinx.coroutines.launch
++import kotlinx.coroutines.withContext
++import org.vpinball.app.ExternalStorage
++import org.vpinball.app.TableManager
++import org.vpinball.app.VPinballManager
++import org.vpinball.app.jni.VPinballLogLevel
++
++/** One row of the browsable listing. */
++data class ArchiveRow(
++    val entry: ArchiveOrg.Entry?,
++    val folderName: String = "",
++    val folderPath: String = "",
++    val count: Int = 0,
++    val installed: Boolean = false,
++    val download: DownloadUiState = DownloadUiState.Idle,
++)
++
++sealed interface DownloadUiState {
++    data object Idle : DownloadUiState
++
++    data class Queued(val position: Int) : DownloadUiState
++
++    data class Running(val percent: Int, val status: String) : DownloadUiState
++
++    data object Done : DownloadUiState
++
++    data class Failed(val message: String) : DownloadUiState
++}
++
++data class ArchiveBrowserUi(
++    val collectionId: String? = null,
++    /** Folder pseudo-path inside the current collection ("" = collection root). */
++    val folder: String = "",
++    val query: String = "",
++    val loading: Boolean = false,
++    val error: String? = null,
++    val rows: List<ArchiveRow> = emptyList(),
++)
++
++class ArchiveBrowserViewModel : ViewModel() {
++    private val metas = mutableMapOf<String, List<ArchiveOrg.ArchiveFileMeta>>()
++    private val entries = mutableMapOf<String, List<ArchiveOrg.Entry>>()
++
++    private val _ui = MutableStateFlow(ArchiveBrowserUi())
++    val ui: StateFlow<ArchiveBrowserUi> = _ui.asStateFlow()
++
++    private val downloadStates = mutableMapOf<String, DownloadUiState>()
++
++    fun openCollection(context: Context, collectionId: String) {
++        appCtx = context
++        _ui.value = _ui.value.copy(collectionId = collectionId, folder = "", query = "", error = null, rows = emptyList())
++        loadCollection(context, collectionId, force = false)
++    }
++
++    fun backToCollections() {
++        _ui.value = ArchiveBrowserUi()
++    }
++
++    fun openFolder(path: String) {
++        _ui.value = _ui.value.copy(folder = path, query = "")
++        rebuildRows()
++    }
++
++    fun goUp() {
++        val current = _ui.value
++        if (current.folder.isEmpty()) {
++            backToCollections()
++            return
++        }
++        val parent = current.folder.substringBeforeLast('/', "")
++        _ui.value = current.copy(folder = parent)
++        rebuildRows()
++    }
++
++    fun setQuery(query: String) {
++        _ui.value = _ui.value.copy(query = query)
++        rebuildRows()
++    }
++
++    fun refresh(context: Context) {
++        appCtx = context
++        _ui.value.collectionId?.let { loadCollection(context, it, force = true) }
++    }
++
++    fun download(context: Context, entry: ArchiveOrg.Entry) {
++        appCtx = context
++        val key = entry.path
++        val existing = downloadStates[key]
++        if (existing is DownloadUiState.Running || existing is DownloadUiState.Queued || existing is DownloadUiState.Done) return
++        queue.addLast(entry)
++        downloadStates[key] = DownloadUiState.Queued(queue.size)
++        rebuildRows()
++        processQueueIfNeeded()
++    }
++
++    private val queue = ArrayDeque<ArchiveOrg.Entry>()
++    private var processing = false
++
++    private fun processQueueIfNeeded() {
++        if (processing) return
++        val next = queue.removeFirstOrNull() ?: return
++        processing = true
++        downloadStates[next.path] = DownloadUiState.Running(0, "Connecting...")
++        rebuildRows()
++        viewModelScopeLaunch {
++            try {
++                performDownload(next)
++                downloadStates[next.path] = DownloadUiState.Done
++            } catch (e: Exception) {
++                VPinballManager.log(VPinballLogLevel.ERROR, "Archive download failed for ${next.path}: ${e.message}")
++                downloadStates[next.path] = DownloadUiState.Failed(e.message ?: "Download failed")
++            }
++            processing = false
++            queue.forEachIndexed { i, e -> if (downloadStates[e.path] is DownloadUiState.Queued) downloadStates[e.path] = DownloadUiState.Queued(i + 1) }
++            processQueueIfNeeded()
++        }
++    }
++
++    private suspend fun performDownload(entry: ArchiveOrg.Entry) {
++        val context = appCtx ?: throw IllegalStateException("no context")
++        val key = entry.path
++        val destDir = destinationDir(context, entry)
++        val isExternalTables = entry.kind == ArchiveOrg.Kind.TABLE && ExternalStorage.isEnabled()
++
++        val file =
++            if (isExternalTables) {
++                // Quest: land straight in /sdcard/vpx so the file also exists for USB/adb workflows.
++                ArchiveOrg.download(entry, destDir) { p, s -> updateDownload(key, DownloadUiState.Running(p, s)) }
++            } else {
++                // SAF/mobile: download to cache, then reuse the standard import pipeline (packs, naming, index).
++                val temp = ArchiveOrg.download(entry, File(context.cacheDir, "archive_dl")) { p, s ->
++                    updateDownload(key, DownloadUiState.Running(p, s))
++                }
++                updateDownload(key, DownloadUiState.Running(100, "Importing..."))
++                val imported = TableManager.getInstance().importTable(Uri.fromFile(temp)) { p, s ->
++                    updateDownload(key, DownloadUiState.Running(p, s))
++                }
++                temp.delete()
++                if (!imported) throw java.io.IOException("Import failed")
++                temp
++            }
++
++        if (entry.kind == ArchiveOrg.Kind.ROM) {
++            VPinballManager.log(VPinballLogLevel.INFO, "ROM installed: ${file.absolutePath}")
++        } else if (isExternalTables) {
++            updateDownload(key, DownloadUiState.Running(100, "Scanning library..."))
++            TableManager.getInstance().refresh()
++        }
++    }
++
++    private fun destinationDir(context: Context, entry: ArchiveOrg.Entry): File =
++        when {
++            entry.kind == ArchiveOrg.Kind.ROM -> context.getExternalFilesDir("pinmame/roms") ?: File(context.filesDir, "roms")
++            ExternalStorage.isEnabled() -> ExternalStorage.rootDir
++            else -> File(context.cacheDir, "archive_dl")
++        }
++
++    private fun loadCollection(context: Context, collectionId: String, force: Boolean) {
++        _ui.value = _ui.value.copy(loading = true, error = null)
++        viewModelScopeLaunch {
++            try {
++                if (force || !metas.containsKey(collectionId)) {
++                    metas[collectionId] = ArchiveOrg.fetchFiles(context, collectionId, force)
++                }
++                entries[collectionId] = ArchiveOrg.playableEntries(collectionId, metas.getValue(collectionId))
++                recomputeWinners()
++                // Pull the other collections in the background so cross-collection duplicate suppression works
++                // no matter which one the user opened first.
++                for (other in ArchiveOrg.COLLECTIONS.map { it.id } - collectionId) {
++                    if (!entries.containsKey(other)) {
++                        runCatching {
++                            metas[other] = ArchiveOrg.fetchFiles(context, other, false)
++                            entries[other] = ArchiveOrg.playableEntries(other, metas.getValue(other))
++                        }
++                    }
++                }
++                recomputeWinners()
++                _ui.value = _ui.value.copy(loading = false)
++                rebuildRows()
++            } catch (e: Exception) {
++                VPinballManager.log(VPinballLogLevel.ERROR, "Failed to load archive listing $collectionId: ${e.message}")
++                _ui.value = _ui.value.copy(loading = false, error = e.message ?: "Failed to load the listing")
++            }
++        }
++    }
++
++    /** identity key -> winning entry (newest mtime; ties prefer the more recent collection). */
++    private val winners = mutableMapOf<String, ArchiveOrg.Entry>()
++
++    private fun recomputeWinners() {
++        winners.clear()
++        for (list in entries.values) {
++            for (e in list) {
++                if (e.kind != ArchiveOrg.Kind.TABLE) continue
++                val key = ArchiveOrg.identityKey(e)
++                // Only suppress duplicates when the identity carries a real 4-digit year; a bare title is too
++                // weak (distinct recreations/MODs share names) and would wrongly hide tables.
++                if (key.endsWith("|")) continue
++                val current = winners[key]
++                if (
++                    current == null ||
++                        (e.mtime.toLongOrNull() ?: 0L) > (current.mtime.toLongOrNull() ?: 0L) ||
++                        ((e.mtime.toLongOrNull() ?: 0L) == (current.mtime.toLongOrNull() ?: 0L) && e.collectionId != ArchiveOrg.ID_2020)
++                ) {
++                    winners[key] = e
++                }
++            }
++        }
++    }
++
++    private fun isSupersededDuplicate(e: ArchiveOrg.Entry): Boolean =
++        e.kind == ArchiveOrg.Kind.TABLE && winners[ArchiveOrg.identityKey(e)]?.let { it.path != e.path || it.collectionId != e.collectionId } == true
++
++    private fun rebuildRows() {
++        val current = _ui.value
++        val collectionId = current.collectionId ?: return
++        val all = entries[collectionId] ?: return
++        val context = appCtx ?: return
++        val tablesDir = if (ExternalStorage.isEnabled()) ExternalStorage.rootDir.absolutePath else null
++
++        fun installed(e: ArchiveOrg.Entry): Boolean {
++            val name = ArchiveOrg.sanitizeName(e.fileName)
++            return when (e.kind) {
++                ArchiveOrg.Kind.ROM -> File(context.getExternalFilesDir("pinmame/roms") ?: File(context.filesDir, "roms"), name).isFile
++                ArchiveOrg.Kind.TABLE ->
++                    tablesDir?.let { File(it, name).isFile } == true ||
++                        org.vpinball.app.TableManager.getInstance().tables.value.any { it.path.endsWith(name) }
++            }
++        }
++
++        val rows: List<ArchiveRow> =
++            if (current.query.isNotBlank()) {
++                val q = current.query.trim().lowercase()
++                all.filter { !isSupersededDuplicate(it) && (it.fileName.lowercase().contains(q) || it.path.lowercase().contains(q)) }
++                    .sortedBy { it.fileName.lowercase() }
++                    .map { ArchiveRow(entry = it, installed = installed(it), download = downloadStates[it.path] ?: DownloadUiState.Idle) }
++            } else {
++                val prefix = if (current.folder.isEmpty()) "" else "${current.folder}/"
++                val inFolder = all.filter { it.path.startsWith(prefix) && !isSupersededDuplicate(it) }
++                val subDirs = sortedMapOf<String, Int>()
++                val files = mutableListOf<ArchiveOrg.Entry>()
++                for (e in inFolder) {
++                    val rest = e.path.removePrefix(prefix)
++                    val slash = rest.indexOf('/')
++                    if (slash >= 0) {
++                        val dirName = rest.substring(0, slash)
++                        subDirs[dirName] = (subDirs[dirName] ?: 0) + 1
++                    } else {
++                        files.add(e)
++                    }
++                }
++                val dirRows = subDirs.map { (name, count) -> ArchiveRow(entry = null, folderName = name, folderPath = "$prefix$name", count = count) }
++                val fileRows =
++                    files.sortedBy { it.fileName.lowercase() }.map {
++                        ArchiveRow(entry = it, installed = installed(it), download = downloadStates[it.path] ?: DownloadUiState.Idle)
++                    }
++                dirRows + fileRows
++            }
++        _ui.value = current.copy(rows = rows)
++    }
++
++    private fun updateDownload(path: String, state: DownloadUiState) {
++        downloadStates[path] = state
++        // Only touch the flow when the row is visible; rebuildRows reads the map anyway.
++        if (_ui.value.rows.any { it.entry?.path == path }) rebuildRows()
++    }
++
++    // Remembered from the entry points to avoid pulling Application into DI.
++    private var appCtx: Context? = null
++
++    private fun viewModelScopeLaunch(block: suspend () -> Unit) {
++        viewModelScope.launch { block() }
++    }
++}
+diff --git a/apps/android/app/src/main/java/org/vpinball/app/archive/ArchiveOrg.kt b/apps/android/app/src/main/java/org/vpinball/app/archive/ArchiveOrg.kt
+new file mode 100644
+index 0000000..7895281
+--- /dev/null
++++ b/apps/android/app/src/main/java/org/vpinball/app/archive/ArchiveOrg.kt
+@@ -0,0 +1,272 @@
++package org.vpinball.app.archive
++
++import android.content.Context
++import android.os.StatFs
++import java.io.File
++import java.io.FileOutputStream
++import java.io.IOException
++import java.net.HttpURLConnection
++import java.net.URL
++import java.net.URLEncoder
++import java.security.MessageDigest
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.withContext
++import kotlinx.serialization.SerialName
++import kotlinx.serialization.Serializable
++import kotlinx.serialization.json.Json
++import org.vpinball.app.VPinballManager
++import org.vpinball.app.jni.VPinballLogLevel
++
++/**
++ * Archive.org table collections browser support: metadata fetch (flat file list with pseudo-directories encoded as
++ * '/' in file names), playability filtering (only entries the VPX engine can load are ever shown), and a resumable
++ * downloader.
++ */
++object ArchiveOrg {
++    const val ID_2020 = "Visual_Pinball_2020-06-20"
++    const val ID_2025 = "Visual-Pinball-Collection-2025-12-29"
++
++    data class Collection(val id: String, val label: String, val blurb: String)
++
++    val COLLECTIONS =
++        listOf(
++            Collection(ID_2020, "Visual Pinball (June 2020 archive)", "Community archive - VPX-era tables only"),
++            Collection(ID_2025, "Visual Pinball Collection (Dec 2025)", "Tables + PinMAME ROMs"),
++        )
++
++    const val PREVIEWS_ASSET_DIR = "archive_previews"
++
++    @Serializable
++    data class ArchiveFileMeta(
++        @SerialName("name") val name: String,
++        @SerialName("size") val size: String? = null,
++        @SerialName("mtime") val mtime: String? = null,
++    )
++
++    @Serializable
++    private data class ArchiveMetadataResponse(@SerialName("files") val files: List<ArchiveFileMeta> = emptyList())
++
++    enum class Kind {
++        TABLE,
++        ROM,
++    }
++
++    data class Entry(
++        val collectionId: String,
++        /** Full archive.org path, e.g. "Visual Pinball [VPXx] PinMame Tables/Foo.zip" */
++        val path: String,
++        val sizeBytes: Long,
++        val kind: Kind,
++        val mtime: String = "",
++    ) {
++        val fileName: String
++            get() = path.substringAfterLast('/')
++    }
++
++    /**
++     * Cross-collection identity for duplicate suppression: "Title" plus the manufacturing year when present, e.g.
++     * "AC-DC (Stern 2012) Back In Black LE-1.2-[D_N][FSS].zip" and "AC-DC (Stern 2012)/....vpx" collapse to
++     * "ac dc|2012". Newest mtime wins across collections.
++     */
++    fun identityKey(entry: Entry): String {
++        var name = entry.fileName
++        val dot = name.lastIndexOf('.')
++        if (dot > 0 && name.length - dot <= 5) name = name.substring(0, dot)
++        name = name.replace(Regex("\\[[^]]*]"), " ")
++        val year = Regex("\\b(1[89]\\d{2}|20\\d{2})\\b").find(name)?.value ?: ""
++        val title = name.substringBefore("(").replace(Regex("[^a-z0-9]+"), " ").trim().lowercase()
++        return "$title|$year"
++    }
++
++    fun kindOf(collectionId: String, path: String): Kind? {
++        val ext = path.substringAfterLast('.', "").lowercase()
++        return when (collectionId) {
++            // Only the VPX-era folders are playable in VPX; VP1-7/VP8/VP9/PhysMod/Miscellaneous are never shown.
++            ID_2020 -> if (path.startsWith("Visual Pinball [VPXx]") && ext == "zip") Kind.TABLE else null
++            ID_2025 ->
++                when {
++                    path.startsWith("tables/") && ext in setOf("zip", "vpx", "vpz") -> Kind.TABLE
++                    path.startsWith("roms/") && ext == "zip" -> Kind.ROM
++                    else -> null
++                }
++            else -> null
++        }
++    }
++
++    fun playableEntries(collectionId: String, metas: List<ArchiveFileMeta>): List<Entry> =
++        metas.mapNotNull { meta ->
++            val kind = kindOf(collectionId, meta.name) ?: return@mapNotNull null
++            Entry(collectionId, meta.name, meta.size?.toLongOrNull() ?: 0L, kind, meta.mtime ?: "")
++        }
++
++    fun downloadUrl(collectionId: String, path: String): String =
++        "https://archive.org/download/$collectionId/" +
++            path.split('/').joinToString("/") { URLEncoder.encode(it, "UTF-8").replace("+", "%20") }
++
++    /** Loads the item file list, cached on disk (the listings are static snapshots, only re-fetched on demand). */
++    suspend fun fetchFiles(context: Context, collectionId: String, force: Boolean): List<ArchiveFileMeta> =
++        withContext(Dispatchers.IO) {
++            val cacheFile = File(context.filesDir, "archive_meta_$collectionId.json")
++            if (!force && cacheFile.isFile) {
++                try {
++                    val cached = JSON.decodeFromString(ArchiveMetadataResponse.serializer(), cacheFile.readText())
++                    if (cached.files.isNotEmpty()) return@withContext cached.files
++                } catch (e: Exception) {
++                    VPinballManager.log(VPinballLogLevel.WARN, "Discarded corrupt archive metadata cache for $collectionId")
++                }
++            }
++
++            val connection = openConnection("https://archive.org/metadata/$collectionId")
++            try {
++                connection.connectTimeout = 15000
++                connection.readTimeout = 30000
++                val status = connection.responseCode
++                if (status != 200) throw IOException("archive.org responded HTTP $status")
++                val body = connection.inputStream.bufferedReader().use { it.readText() }
++                val parsed = JSON.decodeFromString(ArchiveMetadataResponse.serializer(), body)
++                if (parsed.files.isEmpty()) throw IOException("archive.org returned no files for $collectionId")
++                cacheFile.writeText(body)
++                parsed.files
++            } finally {
++                connection.disconnect()
++            }
++        }
++
++    /**
++     * Downloads one entry into [destDir] with progress+resume. Files land as `<name>.part` and are renamed when
++     * complete, so an interrupted download resumes with a Range request.
++     */
++    suspend fun download(
++        entry: Entry,
++        destDir: File,
++        onProgress: (percent: Int, status: String) -> Unit,
++    ): File =
++        withContext(Dispatchers.IO) {
++            if (!destDir.isDirectory && !destDir.mkdirs()) throw IOException("Cannot create ${destDir.absolutePath}")
++
++            val free = StatFs(destDir.absolutePath).availableBytes
++            if (entry.sizeBytes > 0 && free < entry.sizeBytes * 11 / 10) {
++                throw IOException("Not enough free space (${formatBytes(free)} free, ${formatBytes(entry.sizeBytes)} needed)")
++            }
++
++            val target = uniqueTarget(destDir, sanitizeName(entry.fileName))
++            val part = File(destDir, target.name + ".part")
++
++            var start = if (part.isFile) part.length() else 0L
++            var attempts = 0
++            while (true) {
++                attempts++
++                try {
++                    resumeDownload(downloadUrl(entry.collectionId, entry.path), part, start, entry.sizeBytes, onProgress)
++                    break
++                } catch (e: IOException) {
++                    if (attempts >= 3) throw e
++                    start = if (part.isFile) part.length() else 0L
++                    onProgress(0, "Retrying (${attempts + 1}/3)...")
++                }
++            }
++
++            if (entry.sizeBytes > 0 && part.length() != entry.sizeBytes) {
++                part.delete()
++                throw IOException("Downloaded file is incomplete (${part.length()} of $entry.sizeBytes bytes)")
++            }
++            if (!part.renameTo(target)) throw IOException("Failed to finalize ${target.name}")
++            target
++        }
++
++    private fun resumeDownload(
++        url: String,
++        part: File,
++        start: Long,
++        total: Long,
++        onProgress: (Int, String) -> Unit,
++    ) {
++        val connection = openConnection(url)
++        try {
++            connection.connectTimeout = 15000
++            connection.readTimeout = 30000
++            if (start > 0) connection.setRequestProperty("Range", "bytes=$start-")
++            val status = connection.responseCode
++            val from: Long =
++                when {
++                    status == 206 -> start
++                    status == 200 -> {
++                        part.delete()
++                        0L
++                    }
++                    else -> throw IOException("archive.org responded HTTP $status")
++                }
++            val declared = if (status == 206) connection.contentLengthLong + from else connection.contentLengthLong
++            val full = if (declared > 0) declared else total
++
++            if (from > 0 && part.length() != from) part.delete()
++            FileOutputStream(part, from > 0).use { output ->
++                connection.inputStream.use { input ->
++                    val buffer = ByteArray(32 * 1024)
++                    var done = part.length()
++                    var lastPercent = -1
++                    while (true) {
++                        val read = input.read(buffer)
++                        if (read < 0) break
++                        output.write(buffer, 0, read)
++                        done += read
++                        if (full > 0) {
++                            val percent = ((done * 100) / full).toInt().coerceAtMost(99)
++                            if (percent != lastPercent) {
++                                lastPercent = percent
++                                onProgress(percent, "${formatBytes(done)} / ${formatBytes(full)}")
++                            }
++                        } else {
++                            onProgress(0, "${formatBytes(done)}")
++                        }
++                    }
++                }
++            }
++        } finally {
++            connection.disconnect()
++        }
++    }
++
++    private fun openConnection(url: String): HttpURLConnection =
++        (URL(url).openConnection() as HttpURLConnection).apply {
++            instanceFollowRedirects = true
++            setRequestProperty("User-Agent", "vpinball-android/1.0 (VPinballX Quest)")
++            setRequestProperty("Accept-Encoding", "identity")
++        }
++
++    fun sanitizeName(name: String): String {
++        val cleaned = name.replace(Regex("[^A-Za-z0-9 ._\\[\\](){}#\\-+']"), " ").replace(Regex("\\s+"), " ").trim()
++        return if (cleaned.isEmpty() || cleaned.all { it == '.' }) "table.zip" else cleaned
++    }
++
++    private fun uniqueTarget(dir: File, fileName: String): File {
++        if (!File(dir, fileName).exists()) return File(dir, fileName)
++        val stem = fileName.substringBeforeLast('.', fileName)
++        val ext = fileName.substringAfterLast('.', "")
++        var n = 1
++        while (true) {
++            val candidate = if (ext.isEmpty()) "$stem ($n)" else "$stem ($n).$ext"
++            if (!File(dir, candidate).exists()) return File(dir, candidate)
++            n++
++        }
++    }
++
++    fun formatBytes(bytes: Long): String =
++        when {
++            bytes >= 1_000_000_000 -> String.format("%.2f GB", bytes / 1_000_000_000.0)
++            bytes >= 1_000_000 -> String.format("%.1f MB", bytes / 1_000_000.0)
++            bytes >= 1_000 -> String.format("%.0f KB", bytes / 1000.0)
++            else -> "$bytes B"
++        }
++
++    /** Stable key for the in-APK low-res preview pack: md5 of "<collectionId>/<path>". */
++    fun previewKey(entry: Entry): String {
++        val digest = MessageDigest.getInstance("MD5").digest("${entry.collectionId}/${entry.path}".toByteArray())
++        return digest.joinToString("") { "%02x".format(it) } + ".webp"
++    }
++
++    private val JSON = Json {
++        ignoreUnknownKeys = true
++        isLenient = true
++    }
++}
+diff --git a/apps/android/app/src/main/java/org/vpinball/app/di/Modules.kt b/apps/android/app/src/main/java/org/vpinball/app/di/Modules.kt
+index 08263b7..3b011c8 100644
+--- a/apps/android/app/src/main/java/org/vpinball/app/di/Modules.kt
++++ b/apps/android/app/src/main/java/org/vpinball/app/di/Modules.kt
+@@ -3,6 +3,7 @@ package org.vpinball.app.di
+ import org.koin.core.module.dsl.viewModelOf
+ import org.koin.dsl.module
+ import org.vpinball.app.VPinballModel
++import org.vpinball.app.archive.ArchiveBrowserViewModel
+ import org.vpinball.app.ui.screens.landing.LandingScreenViewModel
+ import org.vpinball.app.ui.screens.settings.SettingsViewModel
+ 
+@@ -10,4 +11,5 @@ val appModule = module {
+     viewModelOf(::VPinballModel)
+     viewModelOf(::SettingsViewModel)
+     viewModelOf(::LandingScreenViewModel)
++    viewModelOf(::ArchiveBrowserViewModel)
+ }
+diff --git a/apps/android/app/src/main/java/org/vpinball/app/jni/VPinballInterop.kt b/apps/android/app/src/main/java/org/vpinball/app/jni/VPinballInterop.kt
+index f6564dc..e456b17 100644
+--- a/apps/android/app/src/main/java/org/vpinball/app/jni/VPinballInterop.kt
++++ b/apps/android/app/src/main/java/org/vpinball/app/jni/VPinballInterop.kt
+@@ -30,7 +30,9 @@ enum class VPinballStatus(val value: Int) {
+ enum class VPinballSettingsSection(val value: String) {
+     STANDALONE("Standalone"),
+     PLAYER("Player"),
++    PLAYER_VR("PlayerVR"),
+     PLUGIN_DMDUTIL("Plugin.DMDUtil"),
++    PLUGIN_PINMAME("Plugin.PinMAME"),
+ }
+ 
+ enum class VPinballMaxTexDimension(val value: Int, override val text: String) : VPinballDisplayText {
+diff --git a/apps/android/app/src/main/java/org/vpinball/app/ui/screens/archive/ArchiveBrowserScreen.kt b/apps/android/app/src/main/java/org/vpinball/app/ui/screens/archive/ArchiveBrowserScreen.kt
+new file mode 100644
+index 0000000..2809952
+--- /dev/null
++++ b/apps/android/app/src/main/java/org/vpinball/app/ui/screens/archive/ArchiveBrowserScreen.kt
+@@ -0,0 +1,251 @@
++package org.vpinball.app.ui.screens.archive
++
++import android.graphics.BitmapFactory
++import androidx.activity.compose.BackHandler
++import androidx.compose.foundation.Image
++import androidx.compose.foundation.background
++import androidx.compose.foundation.clickable
++import androidx.compose.foundation.layout.Arrangement
++import androidx.compose.foundation.layout.Box
++import androidx.compose.foundation.layout.Column
++import androidx.compose.foundation.layout.Row
++import androidx.compose.foundation.layout.Spacer
++import androidx.compose.foundation.layout.fillMaxSize
++import androidx.compose.foundation.layout.fillMaxWidth
++import androidx.compose.foundation.layout.height
++import androidx.compose.foundation.layout.padding
++import androidx.compose.foundation.layout.size
++import androidx.compose.foundation.layout.width
++import androidx.compose.foundation.lazy.LazyColumn
++import androidx.compose.foundation.lazy.items
++import androidx.compose.foundation.shape.RoundedCornerShape
++import androidx.compose.foundation.text.KeyboardOptions
++import androidx.compose.material3.Button
++import androidx.compose.material3.LinearProgressIndicator
++import androidx.compose.material3.MaterialTheme
++import androidx.compose.material3.OutlinedButton
++import androidx.compose.material3.Icon
++import androidx.compose.material3.Scaffold
++import androidx.compose.material3.Text
++import androidx.compose.material3.TextButton
++import androidx.compose.material3.TextField
++import androidx.compose.material3.TextFieldDefaults
++import androidx.compose.runtime.Composable
++import androidx.compose.runtime.LaunchedEffect
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.mutableStateOf
++import androidx.compose.runtime.remember
++import androidx.compose.runtime.setValue
++import androidx.compose.ui.Alignment
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.draw.clip
++import androidx.compose.ui.graphics.Color
++import androidx.compose.ui.graphics.asImageBitmap
++import androidx.compose.ui.layout.ContentScale
++import androidx.compose.ui.platform.LocalContext
++import androidx.compose.ui.res.painterResource
++import androidx.compose.ui.text.input.ImeAction
++import androidx.compose.ui.text.style.TextOverflow
++import androidx.compose.ui.unit.dp
++import androidx.lifecycle.compose.collectAsStateWithLifecycle
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.withContext
++import org.vpinball.app.R
++import org.vpinball.app.archive.ArchiveBrowserViewModel
++import org.vpinball.app.archive.ArchiveOrg
++import org.vpinball.app.archive.ArchiveRow
++import org.vpinball.app.archive.DownloadUiState
++
++@Composable
++fun ArchiveBrowserScreen(viewModel: ArchiveBrowserViewModel, onDismiss: () -> Unit, modifier: Modifier = Modifier) {
++    val context = LocalContext.current
++    val ui by viewModel.ui.collectAsStateWithLifecycle()
++
++    BackHandler(enabled = ui.collectionId != null) {
++        if (ui.folder.isEmpty()) viewModel.backToCollections() else viewModel.goUp()
++    }
++
++    val previewNames: Set<String> = remember(context) {
++        runCatching { context.assets.list(ArchiveOrg.PREVIEWS_ASSET_DIR)?.toSet() }.getOrNull() ?: emptySet()
++    }
++
++    Scaffold(
++        modifier = modifier.fillMaxSize(),
++        topBar = {
++            Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
++                Row(verticalAlignment = Alignment.CenterVertically) {
++                    val atRoot = ui.collectionId == null
++                    TextButton(onClick = { if (atRoot) onDismiss() else if (ui.folder.isEmpty()) viewModel.backToCollections() else viewModel.goUp() }) {
++                        Text(if (atRoot) "Close" else if (ui.folder.isEmpty()) "Collections" else "Up")
++                    }
++                    Spacer(Modifier.width(8.dp))
++                    Text(
++                        text =
++                            ui.collectionId
++                                ?.let { id -> ArchiveOrg.COLLECTIONS.firstOrNull { it.id == id }?.label ?: "Archive.org" }
++                                ?: "Download Tables",
++                        style = MaterialTheme.typography.titleMedium,
++                        maxLines = 1,
++                        overflow = TextOverflow.Ellipsis,
++                        modifier = Modifier.weight(1f),
++                    )
++                    if (ui.collectionId != null) {
++                        TextButton(onClick = { viewModel.refresh(context) }) { Text("Refresh") }
++                    }
++                }
++
++                if (ui.collectionId != null) {
++                    TextField(
++                        value = ui.query,
++                        onValueChange = { viewModel.setQuery(it) },
++                        placeholder = { Text("Search this collection") },
++                        leadingIcon = {
++                            Icon(painterResource(R.drawable.img_sf_magnifyingglass), contentDescription = null, modifier = Modifier.size(18.dp))
++                        },
++                        singleLine = true,
++                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
++                        colors =
++                            TextFieldDefaults.colors(
++                                focusedIndicatorColor = Color.Transparent,
++                                unfocusedIndicatorColor = Color.Transparent,
++                                focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant,
++                                unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant,
++                            ),
++                        shape = RoundedCornerShape(12.dp),
++                        modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
++                    )
++                }
++            }
++        },
++    ) { contentPadding ->
++        Box(modifier = Modifier.fillMaxSize().padding(contentPadding)) {
++            when {
++                ui.collectionId == null -> CollectionsList(onOpen = { viewModel.openCollection(context, it) })
++                ui.loading -> Column(modifier = Modifier.fillMaxWidth().padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
++                    LinearProgressIndicator(modifier = Modifier.width(240.dp))
++                    Spacer(Modifier.height(12.dp))
++                    Text("Loading the listing from archive.org...", style = MaterialTheme.typography.bodyMedium)
++                }
++                ui.error != null -> Column(modifier = Modifier.fillMaxWidth().padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
++                    Text("Could not load the listing: ${ui.error}", style = MaterialTheme.typography.bodyMedium)
++                    Spacer(Modifier.height(12.dp))
++                    Button(onClick = { viewModel.refresh(context) }) { Text("Try again") }
++                }
++                ui.rows.isEmpty() -> Text(
++                    "Nothing here.",
++                    style = MaterialTheme.typography.bodyMedium,
++                    modifier = Modifier.padding(24.dp),
++                )
++                else -> LazyColumn(modifier = Modifier.fillMaxSize()) {
++                    items(ui.rows, key = { it.entry?.path ?: "dir:${it.folderPath}" }) { row ->
++                        if (row.entry == null) FolderRow(row, onOpen = { viewModel.openFolder(it) }) else FileRow(row, previewNames, onDownload = { viewModel.download(context, it) })
++                    }
++                    item { Spacer(Modifier.height(24.dp)) }
++                }
++            }
++        }
++    }
++}
++
++@Composable
++private fun CollectionsList(onOpen: (String) -> Unit) {
++    LazyColumn(modifier = Modifier.fillMaxSize(), contentPadding = androidx.compose.foundation.layout.PaddingValues(16.dp)) {
++        items(ArchiveOrg.COLLECTIONS) { collection ->
++            Column(
++                modifier =
++                    Modifier.fillMaxWidth()
++                        .padding(vertical = 6.dp)
++                        .clip(RoundedCornerShape(14.dp))
++                        .background(MaterialTheme.colorScheme.surfaceVariant)
++                        .clickable { onOpen(collection.id) }
++                        .padding(16.dp),
++            ) {
++                Text(collection.label, style = MaterialTheme.typography.titleMedium)
++                Spacer(Modifier.height(4.dp))
++                Text(collection.blurb, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
++            }
++        }
++    }
++}
++
++@Composable
++private fun FolderRow(row: ArchiveRow, onOpen: (String) -> Unit) {
++    Row(
++        modifier = Modifier.fillMaxWidth().clickable { onOpen(row.folderPath) }.padding(horizontal = 20.dp, vertical = 14.dp),
++        verticalAlignment = Alignment.CenterVertically,
++    ) {
++        Text(row.folderName, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis)
++        Text("${row.count}", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
++        Spacer(Modifier.width(8.dp))
++        Icon(painterResource(R.drawable.img_sf_chevron_right), contentDescription = null, modifier = Modifier.size(16.dp))
++    }
++}
++
++@Composable
++private fun FileRow(row: ArchiveRow, previewNames: Set<String>, onDownload: (ArchiveOrg.Entry) -> Unit) {
++    val entry = row.entry ?: return
++    Row(
++        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
++        verticalAlignment = Alignment.CenterVertically,
++        horizontalArrangement = Arrangement.spacedBy(12.dp),
++    ) {
++        EntryThumbnail(entry, previewNames)
++
++        Column(modifier = Modifier.weight(1f)) {
++            Text(entry.fileName, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
++            Spacer(Modifier.height(2.dp))
++            val tag = if (entry.kind == ArchiveOrg.Kind.ROM) "ROM" else "Table"
++            Text(
++                text = "$tag · ${ArchiveOrg.formatBytes(entry.sizeBytes)}" + if (row.installed && row.download !is DownloadUiState.Running) " · in library" else "",
++                style = MaterialTheme.typography.bodySmall,
++                color = MaterialTheme.colorScheme.onSurfaceVariant,
++            )
++        }
++
++        when (val state = row.download) {
++            DownloadUiState.Idle ->
++                if (row.installed) {
++                    Text("Installed", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
++                } else {
++                    Button(onClick = { onDownload(entry) }) { Text("Download") }
++                }
++            is DownloadUiState.Queued -> Text("Queued #${state.position}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
++            is DownloadUiState.Running ->
++                Column(Modifier.width(140.dp)) {
++                    LinearProgressIndicator(progress = { state.percent / 100f }, modifier = Modifier.fillMaxWidth())
++                    Spacer(Modifier.height(4.dp))
++                    Text("${state.percent}% ${state.status}", style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
++                }
++            DownloadUiState.Done -> Text("Added", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
++            is DownloadUiState.Failed ->
++                OutlinedButton(onClick = { onDownload(entry) }) { Text("Retry") }
++        }
++    }
++}
++
++@Composable
++private fun EntryThumbnail(entry: ArchiveOrg.Entry, previewNames: Set<String>) {
++    val context = LocalContext.current
++    val key = remember(entry) { ArchiveOrg.previewKey(entry) }
++    val has = previewNames.contains(key)
++    var bitmap by remember(key) { mutableStateOf<androidx.compose.ui.graphics.ImageBitmap?>(null) }
++    LaunchedEffect(key, has) {
++        if (has && bitmap == null) {
++            bitmap =
++                withContext(Dispatchers.IO) {
++                    runCatching { BitmapFactory.decodeStream(context.assets.open("${ArchiveOrg.PREVIEWS_ASSET_DIR}/$key")) }
++                        .getOrNull()
++                        ?.asImageBitmap()
++                }
++        }
++    }
++
++    Box(modifier = Modifier.size(width = 96.dp, height = 56.dp).clip(RoundedCornerShape(8.dp))) {
++        val bmp = bitmap
++        if (bmp != null) {
++            Image(bitmap = bmp, contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
++        } else {
++            Image(painterResource(R.drawable.img_table_placeholder), contentDescription = null, modifier = Modifier.fillMaxSize())
++        }
++    }
++}
+diff --git a/apps/android/app/src/main/java/org/vpinball/app/ui/screens/landing/ImportTableDropdownMenu.kt b/apps/android/app/src/main/java/org/vpinball/app/ui/screens/landing/ImportTableDropdownMenu.kt
+index 883197c..88cfc93 100644
+--- a/apps/android/app/src/main/java/org/vpinball/app/ui/screens/landing/ImportTableDropdownMenu.kt
++++ b/apps/android/app/src/main/java/org/vpinball/app/ui/screens/landing/ImportTableDropdownMenu.kt
+@@ -1,6 +1,7 @@
+ package org.vpinball.app.ui.screens.landing
+ 
+ import androidx.compose.runtime.Composable
++import org.vpinball.app.BuildConfig
+ import org.vpinball.app.R
+ import org.vpinball.app.ui.screens.common.AppDropdownMenu
+ import org.vpinball.app.ui.screens.common.AppMenuDivider
+@@ -13,18 +14,23 @@ fun ImportTableDropdownMenu(
+     expanded: Boolean,
+     onDismissRequest: () -> Unit,
+     onFiles: () -> Unit,
++    onArchive: () -> Unit,
+     onBlankTable: () -> Unit,
+     onExampleTable: () -> Unit,
+ ) {
+     AppDropdownMenu(expanded = expanded, onDismissRequest = onDismissRequest) {
+         AppMenuHeader("Import from...")
+         AppMenuItem(label = "Files", iconRes = R.drawable.img_sf_doc, onClick = onFiles)
++        AppMenuItem(label = "Archive.org", iconRes = R.drawable.img_sf_arrow_up_right_square, onClick = onArchive)
+ 
+-        AppMenuGroupGap()
++        // Quest build ships without built-in tables (they're read from /sdcard/vpx)
++        if (!BuildConfig.IS_QUEST) {
++            AppMenuGroupGap()
+ 
+-        AppMenuHeader("Built in...")
+-        AppMenuItem(label = "blankTable.vpz", iconRes = R.drawable.img_sf_doc_text, onClick = onBlankTable)
+-        AppMenuDivider()
+-        AppMenuItem(label = "exampleTable.vpz", iconRes = R.drawable.img_sf_doc_text, onClick = onExampleTable)
++            AppMenuHeader("Built in...")
++            AppMenuItem(label = "blankTable.vpz", iconRes = R.drawable.img_sf_doc_text, onClick = onBlankTable)
++            AppMenuDivider()
++            AppMenuItem(label = "exampleTable.vpz", iconRes = R.drawable.img_sf_doc_text, onClick = onExampleTable)
++        }
+     }
+ }
+diff --git a/apps/android/app/src/main/java/org/vpinball/app/ui/screens/landing/LandingBottomBar.kt b/apps/android/app/src/main/java/org/vpinball/app/ui/screens/landing/LandingBottomBar.kt
+index f168337..63ed338 100644
+--- a/apps/android/app/src/main/java/org/vpinball/app/ui/screens/landing/LandingBottomBar.kt
++++ b/apps/android/app/src/main/java/org/vpinball/app/ui/screens/landing/LandingBottomBar.kt
+@@ -77,6 +77,7 @@ fun LandingBottomBar(
+     searchText: String,
+     focusManager: FocusManager,
+     onFiles: () -> Unit,
++    onArchive: () -> Unit,
+     onBlankTable: () -> Unit,
+     onExampleTable: () -> Unit,
+     modifier: Modifier = Modifier,
+@@ -177,6 +178,10 @@ fun LandingBottomBar(
+                         showImportMenu = false
+                         onFiles()
+                     },
++                    onArchive = {
++                        showImportMenu = false
++                        onArchive()
++                    },
+                     onBlankTable = {
+                         showImportMenu = false
+                         onBlankTable()
+diff --git a/apps/android/app/src/main/java/org/vpinball/app/ui/screens/landing/LandingScreen.kt b/apps/android/app/src/main/java/org/vpinball/app/ui/screens/landing/LandingScreen.kt
+index 99b63e5..3879b49 100644
+--- a/apps/android/app/src/main/java/org/vpinball/app/ui/screens/landing/LandingScreen.kt
++++ b/apps/android/app/src/main/java/org/vpinball/app/ui/screens/landing/LandingScreen.kt
+@@ -101,6 +101,9 @@ fun LandingScreen(
+     var importUri by remember { mutableStateOf<Uri?>(null) }
+     var importFilename by remember { mutableStateOf<String?>(null) }
+ 
++    var showArchiveBrowser by remember { mutableStateOf(false) }
++    val archiveBrowserModel: org.vpinball.app.archive.ArchiveBrowserViewModel = koinViewModel()
++
+     var searchActive by remember { mutableStateOf(false) }
+     val searchText by viewModel.search.collectAsStateWithLifecycle()
+ 
+@@ -352,6 +355,7 @@ fun LandingScreen(
+             searchText = searchText,
+             focusManager = focusManager,
+             onFiles = { launcher.launch(arrayOf("*/*")) },
++            onArchive = { showArchiveBrowser = true },
+             onBlankTable = { importBuiltInTable("blankTable.vpz") },
+             onExampleTable = { importBuiltInTable("exampleTable.vpz") },
+             modifier = Modifier.align(Alignment.BottomCenter),
+@@ -413,6 +417,15 @@ fun LandingScreen(
+             onDismissRequest = { showSettingsDialog = false },
+             onViewFile = onViewFile,
+         )
++
++        if (showArchiveBrowser) {
++            Box(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
++                org.vpinball.app.ui.screens.archive.ArchiveBrowserScreen(
++                    viewModel = archiveBrowserModel,
++                    onDismiss = { showArchiveBrowser = false },
++                )
++            }
++        }
+     }
+ }
+ 
+diff --git a/apps/android/app/src/main/java/org/vpinball/app/util/FileUtils.kt b/apps/android/app/src/main/java/org/vpinball/app/util/FileUtils.kt
+index 9719274..066fab2 100644
+--- a/apps/android/app/src/main/java/org/vpinball/app/util/FileUtils.kt
++++ b/apps/android/app/src/main/java/org/vpinball/app/util/FileUtils.kt
+@@ -16,9 +16,10 @@ object FileUtils {
+     private const val MAX_BUF_SIZE = 8192
+ 
+     @Throws(IOException::class)
+-    fun copyAssets(assetManager: AssetManager, srcDir: String, dstDir: File?) {
++    fun copyAssets(assetManager: AssetManager, srcDir: String, dstDir: File?, skip: Set<String> = emptySet()) {
+         val files = assetManager.list(srcDir) ?: emptyArray()
+         for (file in files) {
++            if (file in skip) continue
+             val srcPath = if (srcDir.isNotEmpty()) "$srcDir/$file" else file
+             val dstFile = File(dstDir, file)
+ 
+diff --git a/apps/android/app/src/main/java/org/vpinball/app/util/Table.kt b/apps/android/app/src/main/java/org/vpinball/app/util/Table.kt
+index 37b6bdc..6b70808 100644
+--- a/apps/android/app/src/main/java/org/vpinball/app/util/Table.kt
++++ b/apps/android/app/src/main/java/org/vpinball/app/util/Table.kt
+@@ -92,6 +92,7 @@ suspend fun Table.resetImage() {
+ }
+ 
+ fun Table.hasScriptFile(): Boolean {
++    if (isZipped) return false
+     val tablesPath = VPinballManager.getPath(VPinballPath.TABLES)
+     val scriptRelativePath = path.substringBeforeLast('.') + ".vbs"
+ 
+diff --git a/apps/android/app/src/quest/AndroidManifest.xml b/apps/android/app/src/quest/AndroidManifest.xml
+index 166101d..668c00e 100644
+--- a/apps/android/app/src/quest/AndroidManifest.xml
++++ b/apps/android/app/src/quest/AndroidManifest.xml
+@@ -2,11 +2,17 @@
+ <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+     xmlns:tools="http://schemas.android.com/tools">
+ 
+-    <uses-feature android:name="android.hardware.vr.headtracking" android:required="true" />
++    <uses-feature android:name="android.hardware.vr.headtracking" android:required="true" android:version="1" />
+     <uses-feature android:name="oculus.software.handtracking" android:required="false" />
+     <uses-feature android:name="com.oculus.feature.PASSTHROUGH" android:required="false" />
+ 
++    <!-- Read tables directly from /sdcard/vpx (granted by the user via the native "All files access" panel) -->
++    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
++        tools:ignore="ScopedStorage" />
++
+     <application>
++        <meta-data android:name="com.oculus.supportedDevices" android:value="quest|quest2|questpro|eureka" />
++
+         <activity android:name="VPinballActivity"
+             android:windowSoftInputMode="adjustResize"
+             android:resizeableActivity="true"
+@@ -20,7 +26,10 @@
+         </activity>
+ 
+         <activity android:name="VPinballPlayerActivity"
+-            tools:node="merge">
++            android:exported="true"
++            tools:node="merge"
++            tools:replace="android:exported">
++            <meta-data android:name="com.oculus.vr.focusaware" android:value="true" />
+             <intent-filter>
+                 <action android:name="android.intent.action.MAIN" />
+                 <category android:name="android.intent.category.DEFAULT" />
+diff --git a/lib/src/VPinballLib.cpp b/lib/src/VPinballLib.cpp
+index c685bef..fcdbef3 100644
+--- a/lib/src/VPinballLib.cpp
++++ b/lib/src/VPinballLib.cpp
+@@ -550,25 +550,48 @@ VPINBALL_STATUS VPinballLib::ExtractTableScript(const string& tablePath)
+    return VPINBALL_STATUS_SUCCESS;
+ }
+ 
++#ifdef __ANDROID__
++#include <android/log.h>
++#define LOG_TAG "VPinballNative"
++#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
++#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
++#else
++#define LOGI(...)
++#define LOGE(...)
++#endif
++
+ VPINBALL_STATUS VPinballLib::Play(const string& tablePath)
+ {
+-   if (m_gameLoop || m_playPending.exchange(true))
++   LOGI("VPinballLib::Play called with tablePath='%s', m_gameLoop=%d, m_playPending=%d",
++        tablePath.c_str(), m_gameLoop != nullptr, (bool)m_playPending);
++   if (m_gameLoop || m_playPending.exchange(true)) {
++      LOGE("VPinballLib::Play returning FAILURE: m_gameLoop=%d, m_playPending=%d",
++           m_gameLoop != nullptr, (bool)m_playPending);
+       return VPINBALL_STATUS_FAILURE;
++   }
+ 
+    std::thread([this, tablePath]() {
+-      if ((!tablePath.empty() && LoadTable(tablePath) != VPINBALL_STATUS_SUCCESS) || !m_pTable) {
++      LOGI("VPinballLib::Play background thread started, calling LoadTable('%s')", tablePath.c_str());
++      const VPINBALL_STATUS loadStatus = !tablePath.empty() ? LoadTable(tablePath) : VPINBALL_STATUS_SUCCESS;
++      LOGI("VPinballLib::Play LoadTable completed: status=%d, m_pTable=%p", (int)loadStatus, m_pTable);
++      if (loadStatus != VPINBALL_STATUS_SUCCESS || !m_pTable) {
+          m_playPending = false;
++         LOGE("VPinballLib::Play table load failed! Sending VPINBALL_EVENT_PLAYER_FAILED");
+          SendEvent(VPINBALL_EVENT_PLAYER_FAILED, nullptr);
+          return;
+       }
++      LOGI("VPinballLib::Play scheduling Player creation on SDL MainThread...");
+       SDL_RunOnMainThread([](void*) {
++         LOGI("VPinballLib::Play SDL_RunOnMainThread callback running! Creating Player...");
+          auto& lib = VPinballLib::Instance();
+          // The player outlives this lambda, being stepped from AppIterate and deleted there
+          static LoadProgress loadProgress;
+          lib.m_playerReadySent = false;
+          new Player(lib.m_pTable, Player::PlayMode::Play, loadProgress);
++         LOGI("VPinballLib::Play Player created! Calling OnPlayerCreated()...");
+          lib.OnPlayerCreated();
+          lib.m_playPending = false;
++         LOGI("VPinballLib::Play OnPlayerCreated() finished, m_playPending reset");
+       }, nullptr, false);
+    }).detach();
+ 
+diff --git a/plugins/pinmame/PinMAMEPlugin.cpp b/plugins/pinmame/PinMAMEPlugin.cpp
+index c1fd806..a7c8ad7 100644
+--- a/plugins/pinmame/PinMAMEPlugin.cpp
++++ b/plugins/pinmame/PinMAMEPlugin.cpp
+@@ -234,7 +234,11 @@ PSC_ERROR_IMPLEMENT(scriptApi); // Implement script error
+ 
+ LPI_IMPLEMENT_CPP // Implement shared log support
+ 
++#ifdef __ANDROID__
++MSGPI_FOLDER_VAL_SETTING(pinMAMEPathProp, "PinMAMEPath", "PinMAME Path", "Folder that contains PinMAME subfolders (roms, nvram, ...)", true, "/sdcard/vpx", 1024);
++#else
+ MSGPI_FOLDER_VAL_SETTING(pinMAMEPathProp, "PinMAMEPath", "PinMAME Path", "Folder that contains PinMAME subfolders (roms, nvram, ...)", true, "", 1024);
++#endif
+ MSGPI_BOOL_VAL_SETTING(cheatProp, "Cheat", "Cheat Mode", "", true, false);
+ 
+ void PINMAMECALLBACK OnLogMessage(PINMAME_LOG_LEVEL logLevel, const char* format, va_list args, void* const pUserData)
+@@ -472,6 +476,11 @@ MSGPI_EXPORT void MSGPIAPI PinMAMEPluginLoad(const uint32_t sessionId, const Msg
+       }
+ 
+       // Defaults to the user defined folder from the plugin settings
++      #ifdef __ANDROID__
++      // The setting default is only UI metadata (the value buffer starts empty), so apply the Android default here
++      if (pinMAMEPathProp_Get()[0] == '\0')
++         pinMAMEPathProp_Set("/sdcard/vpx");
++      #endif
+       const std::filesystem::path settingsPath = PluginStrings::PathFromUTF8OrNative(pinMAMEPathProp_Get());
+       if (pinmamePath.empty())
+          pinmamePath = settingsPath;
+diff --git a/src/core/Settings_properties.inl b/src/core/Settings_properties.inl
+index d099c23..5bf0888 100644
+--- a/src/core/Settings_properties.inl
++++ b/src/core/Settings_properties.inl
+@@ -161,7 +161,7 @@ PropBool(Player, DisableAO, "Disable Ambient Occlusion"s, ""s, false);
+ PropBool(Player, DynamicAO, "Dynamic Ambient Occlusion"s, ""s, true);
+ PropEnum(Player, PFReflection, "Reflection Quality"s,
+    "Limit the quality of reflections for better performance.\n'Dynamic' is recommended and will give the best results, but may harm performance.\n'Static Only' has no performance cost (except for VR rendering).\nOther options feature different trade-offs between quality and performance."s,
+-   int, 5, "Disable Reflections"s, "Balls Only"s, "Static Only"s, "Static & Balls"s, "Static & Unsynced Dynamic"s, "Dynamic"s);
++   int, g_isMobile ? 1 : 5, "Disable Reflections"s, "Balls Only"s, "Static Only"s, "Static & Balls"s, "Static & Unsynced Dynamic"s, "Dynamic"s);
+ PropInt(Player, MaxTexDimension, "Maximum texture dimension"s, "Images sized above this limit will be automatically scaled down on load"s, 512, 16384, g_isMobile ? 3072 : 16384);
+ PropInt(Player, AlphaRampAccuracy, "Detail Level"s, "Level of detail for balls and ramps"s, 1, 10, 10);
+ PropEnum(Player, BGSet, "View Mode"s, "Select between desktop, cabinet or 'full single screen' viewing mode configurations (if a table has set them up correctly)"s, int, 0, "Desktop / Full Single Screen"s, "Cabinet"s, "Full Single Screen"s);
+diff --git a/src/core/player.cpp b/src/core/player.cpp
+index c587a8e..8bf850f 100644
+--- a/src/core/player.cpp
++++ b/src/core/player.cpp
+@@ -20,6 +20,7 @@
+ #include "parts/ball.h"
+ #include "parts/flasher.h"
+ #include "parts/light.h"
++#include "parts/plunger.h"
+ #include "parts/primitive.h"
+ #include "parts/Sound.h"
+ #include "physics/cabinet/NudgeHandler.h"
+@@ -249,13 +250,20 @@ Player::Player(PinTable *const table, const PlayMode playMode, LoadProgress &loa
+    case VROverride::ForceOff: vrDetectionMode = 2; break;
+    default: vrDetectionMode = (m_playMode == PlayMode::LiveEdit || m_playMode == PlayMode::FullEdit) ? 2 : m_ptable->GetSettings().GetPlayerVR_AskToTurnOn(); break;
+    }
++      PLOGI.printf("Player::Player VR detection: vrOverride=%d, vrDetectionMode=%d", (int)vrOverride, vrDetectionMode);
+       if (vrDetectionMode != 2) // 2 is VR off (0 is VR on, 1 is autodetect)
+       {
++         PLOGI.printf("Player::Player creating VRDevice...");
+          m_vrDevice = new VRDevice(m_ptable->GetSettings());
+-         if (m_vrDevice->IsOpenXRReady())
++         const bool xrReady = m_vrDevice->IsOpenXRReady();
++         PLOGI.printf("Player::Player VRDevice created: IsOpenXRReady=%d", xrReady);
++         if (xrReady)
+          {
++            PLOGI.printf("Player::Player calling SetupHMD()...");
+             m_vrDevice->SetupHMD();
+-            if (m_vrDevice->IsOpenXRHMDReady())
++            const bool hmdReady = m_vrDevice->IsOpenXRHMDReady();
++            PLOGI.printf("Player::Player SetupHMD() completed: IsOpenXRHMDReady=%d", hmdReady);
++            if (hmdReady)
+                useVR = true;
+             else if (vrDetectionMode == 0) // 0 is VR on
+             {
+@@ -268,10 +276,12 @@ Player::Player(PinTable *const table, const PlayMode playMode, LoadProgress &loa
+             ShowError("VR mode activated but OpenXR initialization failed.");
+          if (!useVR)
+          {
++            PLOGW.printf("Player::Player useVR is FALSE! Deleting VRDevice...");
+             delete m_vrDevice;
+             m_vrDevice = nullptr;
+          }
+       }
++      PLOGI.printf("Player::Player useVR final result: %d", useVR);
+    #endif
+ 
+    #ifdef ENABLE_DX9
+@@ -829,7 +839,18 @@ void Player::InitTableSession(const bool isInitial)
+       int nLoadPerformed = 0;
+       int nLoadInProgress = 0;
+       vector<Texture *> failedPreloads;
+-      m_renderer->m_renderDevice->m_texMan.SetMaxTexDimension(static_cast<unsigned int>(m_ptable->GetSettings().GetPlayer_MaxTexDimension()));
++      {
++         unsigned int maxTexDim = static_cast<unsigned int>(m_ptable->GetSettings().GetPlayer_MaxTexDimension());
++         #ifdef __ANDROID__
++         // Standalone headsets: texture LOD. Table art above 2048 px is wasted on a 1296x1425 eye buffer and costs a lot of bandwidth on a tile based GPU
++         if (m_vrDevice != nullptr && (maxTexDim == 0 || maxTexDim > 2048))
++         {
++            maxTexDim = 2048;
++            PLOGI << "Quest VR: texture size capped to 2048";
++         }
++         #endif
++         m_renderer->m_renderDevice->m_texMan.SetMaxTexDimension(maxTexDim);
++      }
+       m_texLoadStats.Reset();
+       m_texLoadStats.nImagesTotal = static_cast<int>(preloadImages.size());
+       for (const Texture *image : preloadImages)
+@@ -1640,6 +1661,12 @@ Player::~Player()
+    SDL_QuitSubSystem(SDL_INIT_VIDEO); // Balances the init done in the constructor
+ 
+    m_pininput.LogFlipLatencySummary();
++#ifdef __ANDROID__
++   // Always print the worst frames breakdown on close (headset profiling aid, independent of the perf overlay)
++   m_logicProfiler.EnableWorstFrameLogging(true);
++   if (&m_logicProfiler != m_renderProfiler)
++      m_renderProfiler->EnableWorstFrameLogging(true);
++#endif
+    m_logicProfiler.LogWorstFrame();
+    if (&m_logicProfiler != m_renderProfiler)
+    {
+@@ -1828,6 +1855,46 @@ Ball *Player::CreateBall(const float x, const float y, const float z, const floa
+    return pBall;
+ }
+ 
++void Player::SpawnStressBall()
++{
++   if (m_ptable == nullptr)
++      return;
++
++   float x = m_ptable->m_right * 0.5f, y = m_ptable->m_bottom * 0.85f, z = 0.f;
++   Plunger *plunger = nullptr;
++   for (IEditable *const part : m_ptable->GetParts())
++      if (part->GetItemType() == eItemPlunger)
++      {
++         plunger = static_cast<Plunger *>(part);
++         break;
++      }
++
++   Ball *ball = nullptr;
++   IBall *ballCom = nullptr;
++   if (plunger != nullptr && SUCCEEDED(plunger->CreateBall(&ballCom)) && ballCom != nullptr)
++   {
++      // The plunger already placed the ball in its lane: stack it above any ball already sitting there so they do not overlap
++      ballCom->get_X(&x);
++      ballCom->get_Y(&y);
++      ballCom->get_Z(&z);
++      int stacked = 0;
++      for (const Ball *const other : m_vball)
++         if (other->m_hitBall.m_d.m_pos.x - x < 50.f && x - other->m_hitBall.m_d.m_pos.x < 50.f && other->m_hitBall.m_d.m_pos.y - y < 50.f && y - other->m_hitBall.m_d.m_pos.y < 50.f)
++            stacked++;
++      if (stacked > 1) // the new ball counts itself
++         ballCom->put_Z(z + 55.f * static_cast<float>(stacked - 1));
++      ballCom->Release(); // the table owns the ball
++   }
++   else
++   {
++      // No plunger on this table: drop a ball near the bottom center
++      ball = CreateBall(x, y, z, 0.f, 0.f, 0.f, DEFAULT_BALL_SIZE, 1.f);
++      if (ball != nullptr)
++         PLOGI << "Spawned stress-test ball at table bottom center (no plunger)";
++   }
++   PLOGI << "Stress-test ball spawned, " << m_vball.size() << " balls in play";
++}
++
+ void Player::DestroyBall(Ball *pBall)
+ {
+    assert(pBall);
+diff --git a/src/core/player.h b/src/core/player.h
+index 41c0147..780d2a1 100644
+--- a/src/core/player.h
++++ b/src/core/player.h
+@@ -295,6 +295,7 @@ private:
+ public:
+    Ball *CreateBall(const float x, const float y, const float z, const float vx, const float vy, const float vz, const float radius, const float mass);
+    void DestroyBall(Ball *pBall);
++   void SpawnStressBall(); // Spawns an extra ball at the table's plunger (or bottom center if it has none), stacking above balls already there
+ 
+    PhysicsEngine* m_physics = nullptr;
+ 
+diff --git a/src/input/InputManager.cpp b/src/input/InputManager.cpp
+index 23887cc..2128e1b 100644
+--- a/src/input/InputManager.cpp
++++ b/src/input/InputManager.cpp
+@@ -1163,6 +1163,15 @@ void InputManager::CreateInputActions()
+          m_player->m_debugBalls = !m_player->m_debugBalls;
+       }));
+ 
++   // Stress-test hack (kept on purpose): spawns one more ball at the plunger lane on any table, to run many balls at once
++   m_spawnBallActionId = AddAction(std::make_unique<InputAction>(this, "SpawnBall"s, "Spawn Extra Ball"s, keyMapping(SDL_SCANCODE_N),
++      [this](const InputAction&, bool, bool isPressed)
++      {
++         if (m_player->m_liveUI->IsInGameUIOpened() || !isPressed)
++            return;
++         m_player->SpawnStressBall();
++      }))->GetActionId();
++
+    AddAction(std::make_unique<InputAction>(this, "Debugger"s, "Open Debugger"s, keyMapping(SDL_SCANCODE_D),
+       [this](const InputAction&, bool, bool isPressed)
+       {
+diff --git a/src/input/InputManager.h b/src/input/InputManager.h
+index 7539357..3aab79c 100644
+--- a/src/input/InputManager.h
++++ b/src/input/InputManager.h
+@@ -39,6 +39,7 @@ public:
+    unsigned int GetRightNudgeActionId() const { return m_rightNudgeActionId; }
+    unsigned int GetCenterNudgeActionId() const { return m_centerNudgeActionId; }
+    unsigned int GetLaunchBallActionId() const { return m_launchBallActionId; }
++   unsigned int GetSpawnBallActionId() const { return m_spawnBallActionId; }
+    unsigned int GetStartActionId() const { return m_startActionId; }
+    unsigned int GetAddCreditActionId(int idx) const { assert(0 <= idx && idx < 4); return m_addCreditActionId[idx]; }
+    unsigned int GetTiltActionId() const { return m_tiltActionId; }
+@@ -261,6 +262,7 @@ private:
+    unsigned int m_rightNudgeActionId;
+    unsigned int m_centerNudgeActionId;
+    unsigned int m_launchBallActionId;
++   unsigned int m_spawnBallActionId = 0; // Stress-test hack: spawn an extra ball at the launcher
+    unsigned int m_startActionId;
+    unsigned int m_addCreditActionId[4];
+    unsigned int m_tiltActionId;
+diff --git a/src/input/XRInputHandler.h b/src/input/XRInputHandler.h
+index 12c01fc..4d7ab2d 100644
+--- a/src/input/XRInputHandler.h
++++ b/src/input/XRInputHandler.h
+@@ -171,8 +171,11 @@ public:
+          map.MapAction(ButtonMapping::Create(m_joyId, 17, 0.6f), m_pininput.GetStagedRightFlipperActionId());
+          map.MapAction(ButtonMapping::Create(m_joyId, 12), m_pininput.GetVRControllerViewCenteringActionId()); // Left Thumbstick click
+          map.MapAction(ButtonMapping::Create(m_joyId, 13), m_pininput.GetLaunchBallActionId()); // Right Thumbstick click
+-         map.MapAction(ButtonMapping::Create(m_joyId, 4), m_pininput.GetLeftMagnaActionId()); // Squeeze
+-         map.MapAction(ButtonMapping::Create(m_joyId, 5), m_pininput.GetRightMagnaActionId());
++         map.MapAction(ButtonMapping::Create(m_joyId, 2), m_pininput.GetSpawnBallActionId()); // Left menu button: spawn extra ball (stress-test hack)
++         // One-hand play: on each controller the trigger flips its own side and the grip flips the other side
++         // Quest Touch controllers expose the grip only as an analog value (squeeze/value, ids 18/19), there is no squeeze/click
++         map.MapAction(ButtonMapping::Create(m_joyId, 18, 0.3f), m_pininput.GetRightFlipperActionId()); // Left grip -> right flipper
++         map.MapAction(ButtonMapping::Create(m_joyId, 19, 0.3f), m_pininput.GetLeftFlipperActionId()); // Right grip -> left flipper
+          map.MapAction(ButtonMapping::Create(m_joyId, 11), m_pininput.GetAddCreditActionId(0)); // Right buttons
+          map.MapAction(ButtonMapping::Create(m_joyId, 10), m_pininput.GetStartActionId());
+          map.MapAction(ButtonMapping::Create(m_joyId, 8), m_pininput.GetOpenInGameUIActionId()); // Left buttons
+@@ -185,10 +188,11 @@ public:
+          plunger->GetPositionSensor()->SetMapping(SensorMapping::Create(m_joyId, 23, SensorMapping::Type::Position)); // Right stick Y
+          plunger->GetPositionSensor()->GetMapping().SetScale(-1.f);
+          map.MapPlunger(std::move(plunger));
+-         std::unique_ptr<VPX::Physics::GamepadNudge> nudge = std::make_unique<VPX::Physics::GamepadNudge>(&m_pininput);
+-         nudge->GetXSensor().SetMapping(SensorMapping::Create(m_joyId, 20, SensorMapping::Type::Position)); // Left stick X
+-         nudge->GetYSensor().SetMapping(SensorMapping::Create(m_joyId, 21, SensorMapping::Type::Position)); // Left stick Y
+-         map.MapNudge(std::move(nudge));
++         // Disabled by default on Quest to prevent thumbstick drift from continuously nudging/moving the table
++         // std::unique_ptr<VPX::Physics::GamepadNudge> nudge = std::make_unique<VPX::Physics::GamepadNudge>(&m_pininput);
++         // nudge->GetXSensor().SetMapping(SensorMapping::Create(m_joyId, 20, SensorMapping::Type::Position)); // Left stick X
++         // nudge->GetYSensor().SetMapping(SensorMapping::Create(m_joyId, 21, SensorMapping::Type::Position)); // Left stick Y
++         // map.MapNudge(std::move(nudge));
+       };
+       m_pininput.SetDeviceDefaultMapping(m_joyId, defaultMapping);
+    }
+diff --git a/src/parts/ball.cpp b/src/parts/ball.cpp
+index e403d33..3452099 100644
+--- a/src/parts/ball.cpp
++++ b/src/parts/ball.cpp
+@@ -553,6 +553,12 @@ void Ball::Render(const unsigned int renderMask)
+          }
+          ss->SetMatrix(ShaderUniform::ballViewToObj, &viewToObj[0].m[0][0], nEyes);
+ 
++         #if defined(ENABLE_BGFX)
++         const float nearClipZ = bgfx::getCaps()->homogeneousDepth ? -1.f : 0.f;
++         #else
++         constexpr float nearClipZ = 0.f;
++         #endif
++
+          float xL = xMin, xR = xMax, yB = yMin, yT = yMax, z = zMin;
+          if (!inFront)
+          {
+@@ -560,7 +566,7 @@ void Ball::Render(const unsigned int renderMask)
+             // fragment shader raycast sort out the visible part (the sphere is still tested analytically)
+             xL = yB = -1.f;
+             xR = yT = 1.f;
+-            z = 0.f;
++            z = nearClipZ;
+          }
+          else
+          {
+@@ -570,7 +576,7 @@ void Ball::Render(const unsigned int renderMask)
+             xR += padXY;
+             yB -= padXY;
+             yT += padXY;
+-            z = max(0.f, z - 0.001f);
++            z = max(nearClipZ, z - 0.001f);
+          }
+          quadVerts[0] = { xL, yB, z, 0.f, 0.f, 0.f, 0.f, 0.f };
+          quadVerts[1] = { xR, yB, z, 0.f, 0.f, 0.f, 0.f, 0.f };
+diff --git a/src/renderer/RenderDevice.cpp b/src/renderer/RenderDevice.cpp
+index 4ec0551..2b8db9e 100644
+--- a/src/renderer/RenderDevice.cpp
++++ b/src/renderer/RenderDevice.cpp
+@@ -465,12 +465,16 @@ void RenderDevice::RenderThread(RenderDevice* rd, bgfx::Init init)
+       assert((init.reset & BGFX_RESET_VSYNC) == 0); // Display VSync must be disabled as we are synced by OpenXR on the headset display
+       init.type = g_pplayer->m_vrDevice->GetGraphicContextType();
+       init.platformData.context = g_pplayer->m_vrDevice->GetGraphicContext();
++      if (!g_pplayer->m_vrDevice->MakeGraphicContextCurrent())
++      {
++         PLOGE << "Could not make the OpenXR graphics context current on the render thread";
++         exit(-1);
++      }
+       if ((init.type == bgfx::RendererType::Vulkan && !g_isAndroid) || init.type == bgfx::RendererType::Metal)
+          init.platformData.queue = g_pplayer->m_vrDevice->GetGraphicPlatformQueue();
+       assert(init.platformData.context != nullptr);
+-      // For the time being, we do not support having a desktop swapchain along the headset swapchain under Vulkan, so we run BGFX in headless mode
+-      // Note that this is needed for native VR (running directly on the headset)
+-      if (init.type == bgfx::RendererType::Vulkan && g_isAndroid)
++      // Android VR submits to OpenXR and needs no window swapchain.
++      if (g_isAndroid)
+          init.swapChain.nwh = nullptr;
+ #endif
+    }
+@@ -624,75 +628,89 @@ void RenderDevice::BGFXOpenXRRenderLoop(const bgfx::Init& init)
+ 
+       // Let OpenXR throttle rendering, preparing frame on demand when view positions are acquired and predicted display time is defined
+       g_pplayer->m_vrDevice->RenderFrame(this,
+-         [this](RenderTarget* vrRenderTarget)
++         [this](RenderTarget* vrRenderTarget) -> bool
+          {
+             // FIXME No VR target, we should still render to the desktop display
+             if (vrRenderTarget == nullptr)
+-               return;
+-
+-            // Set acquired swapchain images as render target, request a new renderframe from GameLogic thread, and wait for it
+-            BEGIN_SPAN(tagSpanFF, "vpxWaitFrame")
+-            g_pplayer->m_renderProfiler->EnterProfileSection(FrameProfiler::PROFILE_RENDER_WAIT);
+-            m_outputWnd[0]->SetBackBuffer(vrRenderTarget, false);
+-            m_frameRequested = true; // Open the render frame gate while a valid output target is bound
+-            m_frameReadySem.acquire();
+-            m_frameRequested = false;
+-            m_outputWnd[0]->SetBackBuffer(nullptr, false); // as the vrRenderTarget is not valid outside of this scope
+-            g_pplayer->m_renderProfiler->ExitProfileSection();
+-            END_SPAN(tagSpanFF)
+-            if (!m_framePending)
+-               return; // Nothing was submitted (spurious release or shutdown), wait for the next swapchain acquire
++               return false;
+ 
+-            // Submit frame to BGFX (which contains all rendering commands, for VR headset but also other windows like the desktop display,...)
+-            bool noPresent;
++            while (m_renderDeviceAlive)
+             {
+-               BEGIN_SPAN(tagSpan, "VPX->BGFX")
+-               std::lock_guard lock(m_frameMutex);
+-               g_pplayer->m_renderProfiler->NewFrame(g_pplayer->m_time_msec);
+-               g_pplayer->m_renderProfiler->EnterProfileSection(FrameProfiler::PROFILE_RENDER_SUBMIT);
+-               SubmitRenderFrame();
+-               noPresent = m_frameNoPresent;
+-               m_frameNoPresent = false;
+-               m_framePending = false; // Frame consumed: release producers waiting for its submission
+-               g_pplayer->m_vrDevice->UpdateVisibilityMask(this);
++               // Set acquired swapchain images as render target, request a new renderframe from GameLogic thread, and wait for it
++               BEGIN_SPAN(tagSpanFF, "vpxWaitFrame")
++               g_pplayer->m_renderProfiler->EnterProfileSection(FrameProfiler::PROFILE_RENDER_WAIT);
++               m_outputWnd[0]->SetBackBuffer(vrRenderTarget, false);
++               m_frameRequested = true; // Open the render frame gate while a valid output target is bound
++               m_frameReadySem.acquire();
++               m_frameRequested = false;
++               m_outputWnd[0]->SetBackBuffer(nullptr, false); // as the vrRenderTarget is not valid outside of this scope
+                g_pplayer->m_renderProfiler->ExitProfileSection();
+-               END_SPAN(tagSpan)
+-            }
++               END_SPAN(tagSpanFF)
++               if (!m_framePending)
++                  return false; // Nothing was submitted (spurious release or shutdown), wait for the next swapchain acquire
+ 
+-            {
+-               // Screenshot state is concurrently written by the logic thread in CaptureScreenshot
+-               std::lock_guard lock(m_screenshotMutex);
+-               if (m_screenshotFrameDelay > 0)
++               // Submit frame to BGFX (which contains all rendering commands, for VR headset but also other windows like the desktop display,...)
++               bool noPresent;
+                {
+-                  m_screenshotFrameDelay--;
+-                  if (m_screenshotFrameDelay == 0)
++                  BEGIN_SPAN(tagSpan, "VPX->BGFX")
++                  std::lock_guard lock(m_frameMutex);
++                  g_pplayer->m_renderProfiler->NewFrame(g_pplayer->m_time_msec);
++                  g_pplayer->m_renderProfiler->EnterProfileSection(FrameProfiler::PROFILE_RENDER_SUBMIT);
++                  SubmitRenderFrame();
++                  noPresent = m_frameNoPresent;
++                  m_frameNoPresent = false;
++                  m_framePending = false; // Frame consumed: release producers waiting for its submission
++                  g_pplayer->m_vrDevice->UpdateVisibilityMask(this);
++                  g_pplayer->m_renderProfiler->ExitProfileSection();
++                  END_SPAN(tagSpan)
++               }
++
++               if (noPresent)
++               {
++                  // Submit-only frames (e.g. texture uploads) do not draw to the acquired swapchain image:
++                  // flush them without presenting and wait for the actual rendered frame before releasing to OpenXR.
++                  BEGIN_SPAN(tagSpan, "BGFX->GPU")
++                  g_pplayer->m_renderProfiler->EnterProfileSection(FrameProfiler::PROFILE_RENDER_FLIP);
++                  SubmitAndFlipFrame(false);
++                  g_pplayer->m_renderProfiler->ExitProfileSection();
++                  END_SPAN(tagSpan)
++                  continue;
++               }
++
++               {
++                  // Screenshot state is concurrently written by the logic thread in CaptureScreenshot
++                  std::lock_guard lock(m_screenshotMutex);
++                  if (m_screenshotFrameDelay > 0)
+                   {
+-                     for (size_t i = 0; i < m_screenshotWindow.size(); i++)
++                     m_screenshotFrameDelay--;
++                     if (m_screenshotFrameDelay == 0)
+                      {
+-                        if (m_screenshotWindow[i] == m_outputWnd[0])
+-                           RequestVRScreenshot(vrRenderTarget, m_screenshotFilename[i]);
+-                        else if (RenderTarget* const bb = m_screenshotWindow[i]->GetBackBuffer(); bb)
+-                           bgfx::requestScreenShot(bb->GetCoreFrameBuffer(), PathToUTF8(m_screenshotFilename[i]).c_str()); // Passed back as is to OnScreenshotCaptured
++                        for (size_t i = 0; i < m_screenshotWindow.size(); i++)
++                        {
++                           if (m_screenshotWindow[i] == m_outputWnd[0])
++                              RequestVRScreenshot(vrRenderTarget, m_screenshotFilename[i]);
++                           else if (RenderTarget* const bb = m_screenshotWindow[i]->GetBackBuffer(); bb)
++                              bgfx::requestScreenShot(bb->GetCoreFrameBuffer(), PathToUTF8(m_screenshotFilename[i]).c_str()); // Passed back as is to OnScreenshotCaptured
++                        }
+                      }
+                   }
+                }
+-            }
+ 
+-            // Request BGFX to submit to GPU (calls bgfx::frame())
+-            BEGIN_SPAN(tagSpan, "BGFX->GPU")
+-            g_pplayer->m_renderProfiler->EnterProfileSection(FrameProfiler::PROFILE_RENDER_FLIP);
+-            if (noPresent)
+-               SubmitAndFlipFrame(false); // Submit-only frames (e.g. texture uploads) are flushed without being presented
+-            else
++               // Request BGFX to submit to GPU (calls bgfx::frame())
++               BEGIN_SPAN(tagSpan, "BGFX->GPU")
++               g_pplayer->m_renderProfiler->EnterProfileSection(FrameProfiler::PROFILE_RENDER_FLIP);
+                Flip();
+-            m_frameIndex++;
+-            ProcessVRScreenshot();
+-            const bgfx::Stats* stats = bgfx::getStats();
+-            const uint64_t bgfxSubmit = (stats->cpuTimeEnd - stats->cpuTimeBegin) * 1000000ull / stats->cpuTimerFreq;
+-            g_pplayer->m_logicProfiler.OnPresented(usec() - bgfxSubmit);
+-            g_pplayer->m_renderProfiler->ExitProfileSection();
+-            g_pplayer->m_renderProfiler->AdjustBGFXSubmit(static_cast<uint32_t>(bgfxSubmit));
+-            END_SPAN(tagSpan)
++               m_frameIndex++;
++               ProcessVRScreenshot();
++               const bgfx::Stats* stats = bgfx::getStats();
++               const uint64_t bgfxSubmit = (stats->cpuTimeEnd - stats->cpuTimeBegin) * 1000000ull / stats->cpuTimerFreq;
++               g_pplayer->m_logicProfiler.OnPresented(usec() - bgfxSubmit);
++               g_pplayer->m_renderProfiler->ExitProfileSection();
++               g_pplayer->m_renderProfiler->AdjustBGFXSubmit(static_cast<uint32_t>(bgfxSubmit));
++               END_SPAN(tagSpan)
++               return true;
++            }
++            return false;
+          });
+    }
+    g_pplayer->m_vrDevice->ReleaseSession();
+@@ -1543,7 +1561,8 @@ RenderDevice::RenderDevice(
+       Sleep(0);
+ #endif
+    }
+-   m_useLowPrecision = bgfx::getRendererType() == bgfx::RendererType::OpenGLES;
++   // OpenGL ES low-precision uniform clamping (FLT_MIN_VALUE = 2^-14) breaks VPU-scaled VR matrices
++   m_useLowPrecision = !m_isVR && (bgfx::getRendererType() == bgfx::RendererType::OpenGLES);
+ 
+ #elif defined(ENABLE_OPENGL)
+    ///////////////////////////////////
+diff --git a/src/renderer/RenderDevice.h b/src/renderer/RenderDevice.h
+index db50735..1030925 100644
+--- a/src/renderer/RenderDevice.h
++++ b/src/renderer/RenderDevice.h
+@@ -166,11 +166,23 @@ public:
+    RenderTarget* GetOutputBackBuffer() const { return m_outputWnd[0]->GetBackBuffer(); } // The screen render target (the only one which is not stereo when doing stereo rendering)
+ 
+    bool DepthBufferReadBackAvailable() const;
++   // GLES draws both eyes in one pass with GL_OVR_multiview2 (see VPX_ESSL_MULTIVIEW in shaders/bgfx/common.sh, both switches must match)
++   static constexpr bool kEsslMultiview = true;
++   bool IsMultiviewRendering() const
++   {
++      #if defined(ENABLE_BGFX) && defined(__ANDROID__)
++      return kEsslMultiview && bgfx::getRendererType() == bgfx::RendererType::OpenGLES;
++      #else
++      return false;
++      #endif
++   }
+    bool SupportLayeredRendering() const
+    {
+       #if defined(ENABLE_BGFX)
++      if (IsMultiviewRendering())
++         return true;
+       constexpr uint64_t caps = BGFX_CAPS_VIEWPORT_LAYER_ARRAY;
+-      return (bgfx::getCaps()->supported & caps) == caps;
++      return bgfx::getRendererType() != bgfx::RendererType::OpenGLES && (bgfx::getCaps()->supported & caps) == caps;
+       #elif defined(ENABLE_OPENGL)
+       return true;
+       #elif defined(ENABLE_DX9)
+diff --git a/src/renderer/RenderPass.cpp b/src/renderer/RenderPass.cpp
+index f005709..df6ec23 100644
+--- a/src/renderer/RenderPass.cpp
++++ b/src/renderer/RenderPass.cpp
+@@ -263,8 +263,10 @@ bool RenderPass::Execute(const bool log)
+       bgfx::setViewName(m_rt->GetRenderDevice()->m_activeViewId, m_name.append(" [RT=").append(m_rt->m_name).append(1,']').c_str());
+       #endif
+       #endif
++      // With multiview the hardware replicates the draw for each view of the multiview framebuffer: draw once (no instancing per layer)
++      const int nInstances = m_rt->GetRenderDevice()->IsMultiviewRendering() ? 1 : m_rt->m_nLayers;
+       for (RenderCommand* cmd : m_commands)
+-         cmd->Execute(m_rt->m_nLayers, log);
++         cmd->Execute(nInstances, log);
+    }
+    else if (m_singleLayerRendering >= 0)
+    {
+diff --git a/src/renderer/RenderProbe.cpp b/src/renderer/RenderProbe.cpp
+index 1a36502..6320b0e 100644
+--- a/src/renderer/RenderProbe.cpp
++++ b/src/renderer/RenderProbe.cpp
+@@ -219,6 +219,11 @@ int RenderProbe::GetRoughnessDownscale(const int roughness) const
+ {
+    if (m_type == SCREEN_SPACE_TRANSPARENCY)
+       return 1; // No downscaling since this is not supported by hardware for depth buffer
++#ifdef __ANDROID__
++   // Standalone headsets: reflections are sampled bilinearly in screen space, half resolution quarters the fill cost of the probe
++   if (g_pplayer != nullptr && g_pplayer->IsVR())
++      return 2;
++#endif
+    return roughness < 7 ? 1 : 2;
+ }
+ 
+diff --git a/src/renderer/RenderTarget.cpp b/src/renderer/RenderTarget.cpp
+index 2dae5c1..f68d239 100644
+--- a/src/renderer/RenderTarget.cpp
++++ b/src/renderer/RenderTarget.cpp
+@@ -74,7 +74,7 @@ RenderTarget::RenderTarget(RenderDevice* const rd, const SurfaceType type, const
+ RenderTarget::RenderTarget(RenderDevice* const rd, const SurfaceType type, bgfx::FrameBufferHandle fbh, 
+    bgfx::TextureHandle colorTex, bgfx::TextureFormat::Enum colFormat,
+    bgfx::TextureHandle depthTex, bgfx::TextureFormat::Enum depthFormat,
+-   const string& name, const int width, const int height, const colorFormat format)
++   const string& name, const int width, const int height, const colorFormat format, bool ownsAttachments)
+    : m_name(name)
+    , m_type(type)
+    , m_nLayers(type == SurfaceType::RT_DEFAULT ? 1
+@@ -88,6 +88,7 @@ RenderTarget::RenderTarget(RenderDevice* const rd, const SurfaceType type, bgfx:
+    , m_nMSAASamples(1)
+    , m_has_depth(bgfx::isValid(depthTex))
+    , m_shared_depth(false)
++   , m_ownsAttachments(ownsAttachments)
+    , m_color_sampler(nullptr)
+    , m_depth_sampler(nullptr)
+    , m_framebuffer(fbh)
+@@ -100,6 +101,17 @@ RenderTarget::RenderTarget(RenderDevice* const rd, const SurfaceType type, bgfx:
+       m_color_sampler = std::make_shared<Sampler>(rd, name + ".Color", type, colorTex, colFormat, width, height, false);
+    if (bgfx::isValid(depthTex))
+       m_depth_sampler = std::make_shared<Sampler>(rd, name + ".Depth", type, depthTex, depthFormat, width, height, false);
++   if (m_nLayers > 1 && !rd->SupportLayeredRendering())
++   {
++      for (uint16_t layer = 0; layer < m_nLayers; ++layer)
++      {
++         bgfx::Attachment attachments[2];
++         attachments[0].init(colorTex, bgfx::Access::Write, layer, 1, 0, BGFX_ATTACHMENT_NONE);
++         if (m_has_depth)
++            attachments[1].init(depthTex, bgfx::Access::Write, layer, 1, 0, BGFX_ATTACHMENT_NONE);
++         m_framebuffer_layers[layer] = bgfx::createFrameBuffer(m_has_depth ? 2 : 1, attachments);
++      }
++   }
+ }
+ #endif
+ 
+@@ -141,6 +153,7 @@ RenderTarget::RenderTarget(RenderDevice* const rd, const SurfaceType type, const
+    case colorFormat::RG16F: m_colorFormat = bgfx::TextureFormat::RG16F; break;
+    case colorFormat::RGB16F: m_colorFormat = bgfx::TextureFormat::RGBA16F; break;
+    case colorFormat::RGBA16F: m_colorFormat = bgfx::TextureFormat::RGBA16F; break;
++   case colorFormat::RG11B10F: m_colorFormat = bgfx::TextureFormat::RG11B10F; break;
+    case colorFormat::RGB32F: m_colorFormat = bgfx::TextureFormat::RGBA32F; break;
+    case colorFormat::RGBA32F: m_colorFormat = bgfx::TextureFormat::RGBA32F; break;
+    case colorFormat::RGB5: m_colorFormat = bgfx::TextureFormat::RGB5A1; break;
+@@ -165,11 +178,11 @@ RenderTarget::RenderTarget(RenderDevice* const rd, const SurfaceType type, const
+    }
+    else if (with_depth)
+    {
+-      m_depthFormat = bgfx::TextureFormat::D32F;
++      m_depthFormat = bgfx::getRendererType() == bgfx::RendererType::OpenGLES ? bgfx::TextureFormat::D24S8 : bgfx::TextureFormat::D32F;
+       #ifdef ENABLE_XR
+       // For OpenXR, we need to be able to copy from the render depth buffer to the swapchain's depth buffer.
+       // TODO we should use directly the vr's swapchain depth buffer instead of creating a compatible one to avoid the blit
+-      if (g_pplayer->m_vrDevice)
++      if (g_pplayer->m_vrDevice && g_pplayer->m_vrDevice->UseDepthBuffer())
+          m_depthFormat = g_pplayer->m_vrDevice->GetDepthFormat();
+       #endif
+       // For MSAA, the depth attachment is a MSAA surface which BGFX automatically resolves into the texture when the framebuffer is unbound
+@@ -536,13 +549,13 @@ RenderTarget::~RenderTarget()
+    for (uint16_t i = 0; i < static_cast<uint16_t>(m_nLayers); i++)
+       if (bgfx::isValid(m_framebuffer_layers[i]))
+          bgfx::destroy(m_framebuffer_layers[i]);
+-   if (bgfx::isValid(m_color_tex))
++   if (m_ownsAttachments && bgfx::isValid(m_color_tex))
+    {
+       // The color sampler does not own the texture: keep its handle in sync for released render targets
+       m_color_sampler->Invalidate();
+       bgfx::destroy(m_color_tex);
+    }
+-   if (!m_shared_depth && bgfx::isValid(m_depth_tex))
++   if (m_ownsAttachments && !m_shared_depth && bgfx::isValid(m_depth_tex))
+    {
+       m_depth_sampler->Invalidate();
+       bgfx::destroy(m_depth_tex);
+@@ -612,11 +625,14 @@ void RenderTarget::CopyTo(RenderTarget* const dest, const bool copyColor, const
+    const int x2, const int y2, const int w2, const int h2, 
+    const int srcLayer, const int dstLayer)
+ {
+-   const int px1 = x1 == -1 ? 0 : x1, py1 = y1 == -1 ? 0 : y1, pz1 = srcLayer == -1 ? 0 : srcLayer;
++   const bool singleActiveLayer = (srcLayer == -1 && dstLayer == -1 && current_render_layer >= 0 && m_nLayers > 1 && dest->m_nLayers > 1);
++   const int px1 = x1 == -1 ? 0 : x1, py1 = y1 == -1 ? 0 : y1;
++   const int pz1 = singleActiveLayer ? std::min(current_render_layer, m_nLayers - 1) : (srcLayer == -1 ? 0 : srcLayer);
+    const int pw1 = w1 == -1 ? GetWidth() : w1, ph1 = h1 == -1 ? GetHeight() : h1;
+-   const int px2 = x2 == -1 ? 0 : x2, py2 = y2 == -1 ? 0 : y2, pz2 = dstLayer == -1 ? 0 : dstLayer;
++   const int px2 = x2 == -1 ? 0 : x2, py2 = y2 == -1 ? 0 : y2;
++   const int pz2 = singleActiveLayer ? std::min(current_render_layer, dest->m_nLayers - 1) : (dstLayer == -1 ? 0 : dstLayer);
+    const int pw2 = w2 == -1 ? dest->GetWidth() : w2, ph2 = h2 == -1 ? dest->GetHeight() : h2;
+-   const int nLayers = srcLayer == -1 ? m_nLayers : 1;
++   const int nLayers = (srcLayer == -1 && !singleActiveLayer) ? m_nLayers : 1;
+    assert(srcLayer != -1 || dstLayer != -1 || m_nLayers == dest->m_nLayers); // Either we copy a single layer or the full set in which case they must match
+ 
+ #if defined(ENABLE_BGFX)
+@@ -785,4 +801,4 @@ void RenderTarget::Activate(const int layer)
+       CHECKD3D(m_rd->GetCoreDevice()->SetDepthStencilSurface(m_depth_surface));
+    }
+    #endif
+-}
+\ No newline at end of file
++}
+diff --git a/src/renderer/RenderTarget.h b/src/renderer/RenderTarget.h
+index 93b9408..5b35d06 100644
+--- a/src/renderer/RenderTarget.h
++++ b/src/renderer/RenderTarget.h
+@@ -17,7 +17,8 @@ public:
+    RenderTarget(RenderDevice* const rd, const SurfaceType type, const int width, const int height, const colorFormat format); // Default output render target
+    #if defined(ENABLE_BGFX)
+    RenderTarget(RenderDevice* const rd, const SurfaceType type, bgfx::FrameBufferHandle fbh, bgfx::TextureHandle colorTex, bgfx::TextureFormat::Enum colFormat,
+-      bgfx::TextureHandle depthTex, bgfx::TextureFormat::Enum depthFormat, const string& name, const int width, const int height, const colorFormat format);
++      bgfx::TextureHandle depthTex, bgfx::TextureFormat::Enum depthFormat, const string& name, const int width, const int height, const colorFormat format,
++      bool ownsAttachments = true);
+    #endif
+    RenderTarget(RenderDevice* const rd, const SurfaceType type, const string& name, const int width, const int height, const colorFormat format, bool with_depth, int nMSAASamples, const char* failureMessage, RenderTarget* sharedDepth = nullptr, const bool withMipmaps = false);
+    ~RenderTarget();
+@@ -71,6 +72,7 @@ private:
+    const int m_nMSAASamples;
+    const bool m_has_depth;
+    const bool m_shared_depth;
++   const bool m_ownsAttachments = true;
+    std::shared_ptr<Sampler> m_color_sampler;
+    std::shared_ptr<Sampler> m_depth_sampler;
+ 
+diff --git a/src/renderer/RenderView.cpp b/src/renderer/RenderView.cpp
+index 8bbaaae..13c1a81 100644
+--- a/src/renderer/RenderView.cpp
++++ b/src/renderer/RenderView.cpp
+@@ -1083,7 +1083,7 @@ void RenderView::DrawBackground()
+    {
+       rd->Clear(clearType::TARGET | clearType::ZBUFFER, 0x00000000);
+ #ifdef ENABLE_XR
+-      if (std::shared_ptr<MeshBuffer> mask = g_pplayer->m_vrDevice->GetVisibilityMask(); mask)
++      if (std::shared_ptr<MeshBuffer> mask = g_pplayer->m_vrDevice->GetVisibilityMask(); mask && rd->SupportLayeredRendering())
+       {
+          static constexpr Vertex3Ds pos { 0.f, 0.f, 200000.0f }; // Very high depth bias to ensure being rendered before other opaque parts (which are sorted front to back)
+          rd->ResetRenderState();
+diff --git a/src/renderer/Renderer.cpp b/src/renderer/Renderer.cpp
+index b08625f..d3be764 100644
+--- a/src/renderer/Renderer.cpp
++++ b/src/renderer/Renderer.cpp
+@@ -134,7 +134,18 @@ Renderer::Renderer(PinTable* const table, VPX::Window* wnd, VideoSyncMode& syncM
+       ShowError("SMAA or DLAA post-processing AA should not be combined with 10bit-output rendering (will result in visible artifacts)!");
+ 
+ #if defined(ENABLE_BGFX)
+-   constexpr colorFormat renderFormat = colorFormat::RGB16F;
++   colorFormat renderFormat = colorFormat::RGB16F;
++   #ifdef __ANDROID__
++   // Standalone headsets are GPU bandwidth bound: render the scene to a 32bit HDR float target (11/11/10 bits, same range as RGBA16F, no alpha used) instead of RGBA16F (64bit)
++   if (m_stereo3D == STEREO_VR
++      && (bgfx::getCaps()->formats[bgfx::TextureFormat::RG11B10F] & (BGFX_CAPS_FORMAT_TEXTURE_FRAMEBUFFER | BGFX_CAPS_FORMAT_TEXTURE_2D)) == (BGFX_CAPS_FORMAT_TEXTURE_FRAMEBUFFER | BGFX_CAPS_FORMAT_TEXTURE_2D))
++   {
++      renderFormat = colorFormat::RG11B10F;
++      PLOGI << "VR scene render targets use RG11B10F";
++   }
++   else
++      PLOGI << "VR scene render targets use RGBA16F (RG11B10F not renderable)";
++   #endif
+ 
+ #elif defined(ENABLE_OPENGL)
+ #ifndef __OPENGLES__
+@@ -150,9 +161,18 @@ Renderer::Renderer(PinTable* const table, VPX::Window* wnd, VideoSyncMode& syncM
+    constexpr colorFormat renderFormat = colorFormat::RGBA16F;
+ 
+ #endif
+-   const SurfaceType rtType = m_stereo3D == STEREO_OFF || !m_renderDevice->SupportLayeredRendering() ? SurfaceType::RT_DEFAULT : SurfaceType::RT_STEREO;
+-
+-   view->SetupTargets(renderWidthAA, renderHeightAA, rtType, renderFormat, nMSAASamples);
++   const bool stereoTargets = m_stereo3D == STEREO_VR || (m_stereo3D != STEREO_OFF && m_renderDevice->SupportLayeredRendering());
++   const SurfaceType rtType = stereoTargets ? SurfaceType::RT_STEREO : SurfaceType::RT_DEFAULT;
++
++   int sceneMSAASamples = nMSAASamples;
++   #if defined(ENABLE_BGFX) && defined(__ANDROID__)
++   // Standalone headsets: 4x MSAA resolved in tile memory (GL_OVR_multiview_multisampled_render_to_texture, see the bgfx GL backend patch).
++   // It costs almost no bandwidth on a tile based GPU, unlike a regular multisampled target that has to be written out and resolved
++   // Measured on a Quest 2: forcing it on costs about 8% more GPU time, so it stays opt-in through the "MSAA level" setting (the setting now resolves in tile memory)
++   if (m_stereo3D == STEREO_VR && nMSAASamples > 1)
++      PLOGI << "Quest VR: " << nMSAASamples << "x MSAA resolved in tile memory";
++   #endif
++   view->SetupTargets(renderWidthAA, renderHeightAA, rtType, renderFormat, sceneMSAASamples);
+ 
+    // Initialize shaders
+    m_renderDevice->m_basicShader->SetVector(
+@@ -297,7 +317,23 @@ void Renderer::ApplyTableSettings()
+    m_sharpen = m_table->GetSettings().GetPlayer_Sharpen();
+    m_ss_refl = m_table->GetSettings().GetPlayer_SSRefl();
+    m_bloomOff = m_table->GetSettings().GetPlayer_ForceBloomOff();
++#ifdef __ANDROID__
++   // Standalone headsets: the bloom chain is recorded once per eye on GLES (no layered rendering), skip it to save GPU time
++   if (g_pplayer->m_vrDevice != nullptr)
++   {
++      m_bloomOff = true;
++      // Each remaining full-screen post pass is also recorded once per eye on GLES: drop the optional ones (post AA, sharpen, screen space reflections)
++      m_FXAA = 0;
++      m_sharpen = 0;
++      m_ss_refl = false;
++      PLOGI << "Quest VR: optional full-screen passes disabled (bloom, post AA, sharpen, SSR)";
++   }
++#endif
+    m_motionBlurOff = m_table->GetSettings().GetPlayer_ForceMotionBlurOff();
++#ifdef __ANDROID__
++   if (g_pplayer->m_vrDevice != nullptr)
++      m_motionBlurOff = true;
++#endif
+    m_maxReflectionMode = (RenderProbe::ReflectionMode)m_table->GetSettings().GetPlayer_PFReflection();
+    m_trailForBalls = m_table->GetSettings().GetPlayer_BallTrail();
+    m_ballTrailStrength = m_table->GetSettings().GetPlayer_BallTrailStrength();
+diff --git a/src/renderer/VRDevice.cpp b/src/renderer/VRDevice.cpp
+index 68b1cbf..b0b4450 100644
+--- a/src/renderer/VRDevice.cpp
++++ b/src/renderer/VRDevice.cpp
+@@ -35,6 +35,9 @@ extern marker_series series;
+    #include <map>
+    #include <vector>
+    #include <time.h>
++   #if BX_PLATFORM_ANDROID
++   #include <unistd.h>
++   #endif
+ 
+ static inline const char* GetXRErrorString(XrInstance xrInstance, XrResult result)
+ {
+@@ -113,6 +116,10 @@ inline static void XrPosef_ToMatrix3D(Matrix3D* result, const XrPosef* pose)
+ #include "XRVulkanBackend.h"
+ #endif
+ 
++#if BX_PLATFORM_ANDROID
++#include "XROpenGLESBackend.h"
++#endif
++
+ #ifdef XR_USE_GRAPHICS_API_METAL
+ #include "XRMetalBackend.h"
+ #endif
+@@ -202,7 +209,7 @@ VRDevice::VRDevice(const Settings& settings)
+          return false;
+       };
+       // VRDevice is created before bgfx initialization (since it creates the graphic context expected by OpenXR), so bgfx::getRendererType() is not defined at this point.
+-      // Renderer is determined at compile time based on platform: D3D11 for Windows, Vulkan for Android.
++      // Select the OpenXR graphics API before initializing BGFX.
+       #if BX_PLATFORM_WINDOWS
+          const string gfxBackend = g_settingsService.GetActiveSettings().GetPlayer_GfxBackend();
+          if (gfxBackend == "Vulkan"sv)
+@@ -218,7 +225,10 @@ VRDevice::VRDevice(const Settings& settings)
+             m_rendererType = bgfx::RendererType::Enum::Direct3D12;
+          else
+             m_rendererType = bgfx::RendererType::Enum::Direct3D11; // Default to Direct3D 11
+-      #elif BX_PLATFORM_ANDROID || BX_PLATFORM_LINUX
++      #elif BX_PLATFORM_ANDROID
++         const string gfxBackend = g_settingsService.GetActiveSettings().GetPlayer_GfxBackend();
++         m_rendererType = gfxBackend == "Vulkan"sv ? bgfx::RendererType::Vulkan : bgfx::RendererType::OpenGLES;
++      #elif BX_PLATFORM_LINUX
+          m_rendererType = bgfx::RendererType::Enum::Vulkan;
+       #elif BX_PLATFORM_OSX
+          m_rendererType = bgfx::RendererType::Enum::Metal;
+@@ -228,6 +238,11 @@ VRDevice::VRDevice(const Settings& settings)
+       bool hasGraphicBackend = false;
+       switch (m_rendererType)
+       {
++      #if BX_PLATFORM_ANDROID
++         case bgfx::RendererType::Enum::OpenGLES:
++            hasGraphicBackend = EnableExtensionIfSupported(XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME);
++            break;
++      #endif
+       #ifdef XR_USE_GRAPHICS_API_VULKAN
+          case bgfx::RendererType::Enum::Vulkan:
+             // According to https://github.khronos.org/OpenXR-Inventory/runtime_extension_support.html all runtimes that support XR_KHR_VULKAN_ENABLE_EXTENSION_NAME do support XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME
+@@ -249,7 +264,10 @@ VRDevice::VRDevice(const Settings& settings)
+       if (!hasGraphicBackend)
+          return;
+ 
+-      m_depthExtensionSupported = EnableExtensionIfSupported(XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME);
++      // On OpenGL ES (Quest), depth swapchain blits are unreliable/expensive and OpenGL ES NDC Z requires rematching:
++      // keep color-only composition layers and avoid XR_KHR_composition_layer_depth.
++      m_depthExtensionSupported = (m_rendererType != bgfx::RendererType::OpenGLES)
++         && EnableExtensionIfSupported(XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME);
+       m_colorSpaceExtensionSupported = EnableExtensionIfSupported(XR_FB_COLOR_SPACE_EXTENSION_NAME);
+       m_visibilityMaskExtensionSupported = EnableExtensionIfSupported(XR_KHR_VISIBILITY_MASK_EXTENSION_NAME);
+       #if BX_PLATFORM_WINDOWS
+@@ -260,6 +278,22 @@ VRDevice::VRDevice(const Settings& settings)
+       m_passthroughExtensionSupported = EnableExtensionIfSupported(XR_FB_PASSTHROUGH_EXTENSION_NAME);
+       m_displayRefreshRateExtensionSupported = EnableExtensionIfSupported(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
+       m_displayRefreshRateMode = settings.GetPlayerVR_DisplayRefreshRate();
++      m_resFactor = settings.GetPlayerVR_ResFactor();
++      #if BX_PLATFORM_ANDROID
++      // Quest defaults when the user has not configured anything: 90% render scale and a locked 72 Hz
++      if (m_resFactor <= 0.1f)
++         m_resFactor = 0.9f;
++      if (m_displayRefreshRateMode == 0)
++         m_displayRefreshRateMode = 1;
++      #endif
++      PLOGI << "VR settings: ResFactor=" << m_resFactor << " DisplayRefreshRate mode=" << m_displayRefreshRateMode;
++      #if BX_PLATFORM_ANDROID
++      m_androidThreadSettingsSupported = EnableExtensionIfSupported(XR_KHR_ANDROID_THREAD_SETTINGS_EXTENSION_NAME);
++      m_perfSettingsSupported = EnableExtensionIfSupported(XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME);
++      m_foveationSupported = EnableExtensionIfSupported(XR_FB_FOVEATION_EXTENSION_NAME);
++      m_foveationSupported &= EnableExtensionIfSupported(XR_FB_FOVEATION_CONFIGURATION_EXTENSION_NAME);
++      m_foveationSupported &= EnableExtensionIfSupported(XR_FB_SWAPCHAIN_UPDATE_STATE_EXTENSION_NAME);
++      #endif
+       #ifdef DEBUG
+          m_debugUtilsExtensionSupported = EnableExtensionIfSupported(XR_EXT_DEBUG_UTILS_EXTENSION_NAME);
+       #endif
+@@ -298,6 +332,20 @@ VRDevice::VRDevice(const Settings& settings)
+          OPENXR_CHECK(xrGetInstanceProcAddr(m_xrInstance, "xrGetDisplayRefreshRateFB", (PFN_xrVoidFunction*)&m_xrGetDisplayRefreshRateFB), "Failed to get xrGetDisplayRefreshRateFB.");
+          OPENXR_CHECK(xrGetInstanceProcAddr(m_xrInstance, "xrRequestDisplayRefreshRateFB", (PFN_xrVoidFunction*)&m_xrRequestDisplayRefreshRateFB), "Failed to get xrRequestDisplayRefreshRateFB.");
+       }
++      #if BX_PLATFORM_ANDROID
++      m_mainThreadTid = static_cast<uint32_t>(gettid()); // This runs on the logic (main) thread
++      if (m_androidThreadSettingsSupported)
++         xrGetInstanceProcAddr(m_xrInstance, "xrSetAndroidApplicationThreadKHR", (PFN_xrVoidFunction*)&m_xrSetAndroidApplicationThreadKHR);
++      if (m_perfSettingsSupported)
++         xrGetInstanceProcAddr(m_xrInstance, "xrPerfSettingsSetPerformanceLevelEXT", (PFN_xrVoidFunction*)&m_xrPerfSettingsSetPerformanceLevelEXT);
++      if (m_foveationSupported)
++      {
++         xrGetInstanceProcAddr(m_xrInstance, "xrCreateFoveationProfileFB", (PFN_xrVoidFunction*)&m_xrCreateFoveationProfileFB);
++         xrGetInstanceProcAddr(m_xrInstance, "xrDestroyFoveationProfileFB", (PFN_xrVoidFunction*)&m_xrDestroyFoveationProfileFB);
++         xrGetInstanceProcAddr(m_xrInstance, "xrUpdateSwapchainFB", (PFN_xrVoidFunction*)&m_xrUpdateSwapchainFB);
++         m_foveationSupported = m_xrCreateFoveationProfileFB && m_xrUpdateSwapchainFB;
++      }
++      #endif
+       if (m_visibilityMaskExtensionSupported)
+       {
+          OPENXR_CHECK(xrGetInstanceProcAddr(m_xrInstance, "xrGetVisibilityMaskKHR", (PFN_xrVoidFunction*)&xrGetVisibilityMaskKHR), "Failed to get xrGetVisibilityMaskKHR.");
+@@ -475,6 +523,8 @@ XrBool32 VRDevice::OpenXRMessageCallbackFunction(XrDebugUtilsMessageSeverityFlag
+ 
+ void* VRDevice::GetGraphicContext() const { return m_backend->GetGraphicContext(); }
+ 
++bool VRDevice::MakeGraphicContextCurrent() { return m_backend->MakeGraphicContextCurrent(); }
++
+ void* VRDevice::GetGraphicPlatformQueue() const { return m_backend->GetGraphicPlatformQueue(); }
+ 
+ bgfx::RendererType::Enum VRDevice::GetGraphicContextType() const { return m_backend->GetRendererType(); }
+@@ -498,29 +548,10 @@ void VRDevice::SetupHMD()
+    if (m_colorSpaceExtensionSupported)
+       m_systemProperties.next = &colorSpaceProperties;
+    OPENXR_CHECK(xrGetSystemProperties(m_xrInstance, m_systemID, &m_systemProperties), "Failed to get SystemProperties.");
++   m_systemProperties.next = nullptr;
+    if (m_colorSpaceExtensionSupported)
+-   {
+       PLOGI << "Native XR device colorspace: " << colorSpaceProperties.colorSpace;
+ 
+-      // Set color space to get the same rendering on all HMD and usual desktop play
+-      PFN_xrEnumerateColorSpacesFB xrEnumerateColorSpacesFB;
+-      OPENXR_CHECK(xrGetInstanceProcAddr(m_xrInstance, "xrEnumerateColorSpacesFB", (PFN_xrVoidFunction*)&xrEnumerateColorSpacesFB), "Failed to get xrEnumerateColorSpacesFB.");
+-      PFN_xrSetColorSpaceFB xrSetColorSpaceFB;
+-      OPENXR_CHECK(xrGetInstanceProcAddr(m_xrInstance, "xrSetColorSpaceFB", (PFN_xrVoidFunction*)&xrSetColorSpaceFB), "Failed to get xrSetColorSpaceFB.");
+-      uint32_t colorSpaceCount;
+-      xrEnumerateColorSpacesFB(m_session, 0, &colorSpaceCount, nullptr);
+-      XrColorSpaceFB* colorSpaces = new XrColorSpaceFB[colorSpaceCount];
+-      xrEnumerateColorSpacesFB(m_session, colorSpaceCount, &colorSpaceCount, colorSpaces);
+-      for (uint32_t i = 0; i < colorSpaceCount; i++)
+-      {
+-         if (colorSpaces[i] == XR_COLOR_SPACE_REC709_FB)
+-         {
+-            xrSetColorSpaceFB(m_session, XR_COLOR_SPACE_REC709_FB);
+-            break;
+-         }
+-      }
+-   }
+-
+    // Gets the View Configuration Types. The first call gets the count of the array that will be returned. The next call fills out the array.
+    uint32_t viewConfigurationCount = 0;
+    OPENXR_CHECK(xrEnumerateViewConfigurations(m_xrInstance, m_systemID, 0, &viewConfigurationCount, nullptr), "Failed to enumerate View Configurations.");
+@@ -582,7 +613,8 @@ void VRDevice::SetupHMD()
+    assert(m_viewConfigurationViews[0].recommendedSwapchainSampleCount == m_viewConfigurationViews[1].recommendedSwapchainSampleCount);
+ 
+    // Let the user choose the down/super sampling
+-   const float resFactor = g_pplayer ? g_settingsService.GetActiveSettings().GetPlayerVR_ResFactor() : -1.f;
++   // g_pplayer is still null while the Player constructor runs SetupHMD, so use the factor captured at construction
++   const float resFactor = m_resFactor;
+    if (resFactor <= 0.1f || resFactor > 10.f)
+    {
+       m_eyeWidth = m_viewConfigurationViews[0].recommendedImageRectWidth;
+@@ -608,7 +640,19 @@ void VRDevice::SetupHMD()
+    PLOGI << "Headset maximum resolution: " << m_viewConfigurationViews[0].maxImageRectWidth << 'x' << m_viewConfigurationViews[0].maxImageRectHeight;
+    PLOGI << "Selected resolution: " << m_eyeWidth << 'x' << m_eyeHeight;
+ 
+-   // Create graphics backend early so GetGraphicContext() can provide Vulkan handles to BGFX
++   // Create the graphics backend before BGFX so it can adopt the OpenXR context.
++   #if BX_PLATFORM_ANDROID
++   if (m_rendererType == bgfx::RendererType::OpenGLES)
++   {
++      auto backend = std::make_unique<XROpenGLESBackend>(m_xrInstance, m_systemID);
++      if (!backend->GetGraphicContext())
++      {
++         m_systemID = XR_NULL_SYSTEM_ID;
++         return;
++      }
++      m_backend = std::move(backend);
++   }
++   #endif
+    #if BX_PLATFORM_WINDOWS || BX_PLATFORM_ANDROID || BX_PLATFORM_LINUX
+    if (m_rendererType == bgfx::RendererType::Vulkan)
+    {
+@@ -713,6 +757,36 @@ void VRDevice::CreateSession()
+    OPENXR_CHECK(xrCreateSession(m_xrInstance, &sessionCI, &m_session), "Failed to create Session.");
+    assert(m_session);
+ 
++   #if BX_PLATFORM_ANDROID
++   // CreateSession runs on the render thread: flag it and the logic thread to the runtime, and ask for sustained high CPU/GPU levels (not BOOST, which throttles thermally)
++   if (m_xrSetAndroidApplicationThreadKHR)
++   {
++      const XrResult rMain = m_xrSetAndroidApplicationThreadKHR(m_session, XR_ANDROID_THREAD_TYPE_APPLICATION_MAIN_KHR, m_mainThreadTid);
++      const XrResult rRender = m_xrSetAndroidApplicationThreadKHR(m_session, XR_ANDROID_THREAD_TYPE_RENDERER_MAIN_KHR, static_cast<uint32_t>(gettid()));
++      PLOGI << "OpenXR thread hints: main tid " << m_mainThreadTid << " => " << rMain << ", render tid " << gettid() << " => " << rRender;
++   }
++   if (m_xrPerfSettingsSetPerformanceLevelEXT)
++   {
++      const XrResult rCpu = m_xrPerfSettingsSetPerformanceLevelEXT(m_session, XR_PERF_SETTINGS_DOMAIN_CPU_EXT, XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT);
++      // GPU is the measured bottleneck (90%+ busy while playing, clock stuck at 525 of 587 MHz): ask for the boost level
++      const XrResult rGpu = m_xrPerfSettingsSetPerformanceLevelEXT(m_session, XR_PERF_SETTINGS_DOMAIN_GPU_EXT, XR_PERF_SETTINGS_LEVEL_BOOST_EXT);
++      PLOGI << "OpenXR performance levels (CPU sustained high, GPU boost): CPU => " << rCpu << ", GPU => " << rGpu;
++   }
++   #endif
++
++   if (m_colorSpaceExtensionSupported)
++   {
++      PFN_xrSetColorSpaceFB setColorSpace = nullptr;
++      OPENXR_CHECK(xrGetInstanceProcAddr(m_xrInstance, "xrSetColorSpaceFB", reinterpret_cast<PFN_xrVoidFunction*>(&setColorSpace)),
++         "Failed to get xrSetColorSpaceFB.");
++      if (setColorSpace)
++      {
++         const XrResult result = setColorSpace(m_session, XR_COLOR_SPACE_REC709_FB);
++         if (XR_FAILED(result))
++            PLOGW << "OpenXR could not select Rec. 709 color space: " << result;
++      }
++   }
++
+    // Initialize passthrough if supported (Meta Quest MR feature)
+    if (m_passthroughExtensionSupported && g_pplayer && g_settingsService.GetActiveSettings().GetPlayerVR_UsePassthroughColor())
+    {
+@@ -764,13 +838,16 @@ void VRDevice::CreateSession()
+    OPENXR_CHECK(xrEnumerateSwapchainFormats(m_session, 0, &formatCount, nullptr), "Failed to enumerate Swapchain Formats");
+    std::vector<int64_t> formats(formatCount);
+    OPENXR_CHECK(xrEnumerateSwapchainFormats(m_session, formatCount, &formatCount, formats.data()), "Failed to enumerate Swapchain Formats");
+-   if (m_backend->SelectDepthSwapchainFormat(formats) == 0)
++   if (m_depthExtensionSupported && m_backend->SelectDepthSwapchainFormat(formats) == 0)
+    {
+       PLOGE << "Failed to find depth format for Swapchain." ;
+       assert(false);
+    }
+ 
+-   for (int i = 0; i < 2; i++)
++   m_depthSwapchainInfo = {};
++   m_depthSwapchainInfo.format = bgfx::TextureFormat::D24S8;
++   const int swapchainCount = m_depthExtensionSupported ? 2 : 1;
++   for (int i = 0; i < swapchainCount; i++)
+    {
+       SwapchainInfo& swapchain = i == 0 ? m_colorSwapchainInfo : m_depthSwapchainInfo;
+       swapchain.backendFormat = i == 0 ? m_backend->SelectColorSwapchainFormat(formats) : m_backend->SelectDepthSwapchainFormat(formats);
+@@ -779,13 +856,22 @@ void VRDevice::CreateSession()
+       swapchain.arraySize = static_cast<uint32_t>(m_viewConfigurationViews.size());
+ 
+       XrSwapchainCreateInfo swapchainCreateInfo { XR_TYPE_SWAPCHAIN_CREATE_INFO };
++      #if BX_PLATFORM_ANDROID
++      // Fixed foveated rendering on the color swapchain: the runtime lowers the shading density toward the edge of each eye
++      XrSwapchainCreateInfoFoveationFB foveationCreateInfo { XR_TYPE_SWAPCHAIN_CREATE_INFO_FOVEATION_FB };
++      if (i == 0 && m_foveationSupported)
++      {
++         foveationCreateInfo.flags = 0;
++         swapchainCreateInfo.next = &foveationCreateInfo;
++      }
++      #endif
+       swapchainCreateInfo.arraySize = swapchain.arraySize;
+       swapchainCreateInfo.format = swapchain.backendFormat;
+       swapchainCreateInfo.width = swapchain.width;
+       swapchainCreateInfo.height = swapchain.height;
+       swapchainCreateInfo.mipCount = 1;
+       swapchainCreateInfo.faceCount = 1;
+-      swapchainCreateInfo.sampleCount = m_viewConfigurationViews[0].recommendedSwapchainSampleCount;
++      swapchainCreateInfo.sampleCount = m_rendererType == bgfx::RendererType::OpenGLES ? 1 : m_viewConfigurationViews[0].recommendedSwapchainSampleCount;
+       swapchainCreateInfo.createFlags = 0;
+       swapchainCreateInfo.usageFlags = XR_SWAPCHAIN_USAGE_SAMPLED_BIT
+          | (i == 0 ? (XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_SRC_BIT) : (XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT));
+@@ -793,6 +879,26 @@ void VRDevice::CreateSession()
+       swapchainCreateInfo.usageFlags &= ~XR_SWAPCHAIN_USAGE_TRANSFER_SRC_BIT;
+       #endif
+       OPENXR_CHECK(xrCreateSwapchain(m_session, &swapchainCreateInfo, &swapchain.swapchain), "Failed to create Swapchain");
++      #if BX_PLATFORM_ANDROID
++      if (i == 0 && m_foveationSupported)
++      {
++         XrFoveationLevelProfileCreateInfoFB levelProfile { XR_TYPE_FOVEATION_LEVEL_PROFILE_CREATE_INFO_FB };
++         levelProfile.level = XR_FOVEATION_LEVEL_HIGH_FB;
++         levelProfile.verticalOffset = 0.f;
++         levelProfile.dynamic = XR_FOVEATION_DYNAMIC_DISABLED_FB;
++         XrFoveationProfileCreateInfoFB profileCreateInfo { XR_TYPE_FOVEATION_PROFILE_CREATE_INFO_FB };
++         profileCreateInfo.next = &levelProfile;
++         const XrResult rProfile = m_xrCreateFoveationProfileFB(m_session, &profileCreateInfo, &m_foveationProfile);
++         XrResult rUpdate = XR_ERROR_RUNTIME_FAILURE;
++         if (rProfile == XR_SUCCESS)
++         {
++            XrSwapchainStateFoveationFB foveationState { XR_TYPE_SWAPCHAIN_STATE_FOVEATION_FB };
++            foveationState.profile = m_foveationProfile;
++            rUpdate = m_xrUpdateSwapchainFB(swapchain.swapchain, reinterpret_cast<XrSwapchainStateBaseHeaderFB*>(&foveationState));
++         }
++         PLOGI << "OpenXR fixed foveated rendering (level high): profile => " << rProfile << ", swapchain update => " << rUpdate;
++      }
++      #endif
+ 
+       uint32_t swapchainImageCount;
+       OPENXR_CHECK(xrEnumerateSwapchainImages(swapchain.swapchain, 0, &swapchainImageCount, nullptr), "Failed to enumerate Swapchain Images.");
+@@ -800,7 +906,7 @@ void VRDevice::CreateSession()
+       OPENXR_CHECK(xrEnumerateSwapchainImages(swapchain.swapchain, swapchainImageCount, &swapchainImageCount, swapchainImages), "Failed to enumerate Swapchain Images.");
+       m_backend->CreateImageViews(swapchain);
+    }
+-   m_swapchainRenderTargets.resize(m_colorSwapchainInfo.imageViews.size() * m_depthSwapchainInfo.imageViews.size());
++   m_swapchainRenderTargets.resize(m_depthExtensionSupported ? m_colorSwapchainInfo.imageViews.size() * m_depthSwapchainInfo.imageViews.size() : m_colorSwapchainInfo.imageViews.size());
+ 
+    // The LiveUI renders to a dedicated offscreen surface, drawn inside the scene as a world-space quad (created lazily
+    // in RenderFrame). 16:9 surface matching the desktop UI layout (the quad keeps the same ratio), sized from the eye
+@@ -964,6 +1070,15 @@ void VRDevice::PollEvents()
+             OPENXR_CHECK(xrBeginSession(m_session, &sessionBeginInfo), "Failed to begin Session.");
+             m_sessionRunning = true;
+             ApplyDisplayRefreshRate();
++            #if BX_PLATFORM_ANDROID
++            // The runtime ignores performance levels requested before the session is running: apply them again now
++            if (m_xrPerfSettingsSetPerformanceLevelEXT)
++            {
++               const XrResult rCpu = m_xrPerfSettingsSetPerformanceLevelEXT(m_session, XR_PERF_SETTINGS_DOMAIN_CPU_EXT, XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT);
++               const XrResult rGpu = m_xrPerfSettingsSetPerformanceLevelEXT(m_session, XR_PERF_SETTINGS_DOMAIN_GPU_EXT, XR_PERF_SETTINGS_LEVEL_BOOST_EXT);
++               PLOGI << "OpenXR performance levels re-applied with running session: CPU => " << rCpu << ", GPU => " << rGpu;
++            }
++            #endif
+          }
+          if (sessionStateChanged->state == XR_SESSION_STATE_STOPPING)
+          {
+@@ -1283,7 +1398,7 @@ void VRDevice::UpdateUIPointer(XrTime predictedDisplayTime, float vpuToWorldScal
+    pointer.headScene[2] = headScene.z;
+ }
+ 
+-void VRDevice::RenderFrame(RenderDevice* rd, const std::function<void(RenderTarget* vrRenderTarget)>& submitFrame)
++void VRDevice::RenderFrame(RenderDevice* rd, const std::function<bool(RenderTarget* vrRenderTarget)>& submitFrame)
+ {
+    assert(m_session);
+ 
+@@ -1504,6 +1619,17 @@ void VRDevice::RenderFrame(RenderDevice* rd, const std::function<void(RenderTarg
+             XrPosef_ToMatrix3D(&view, &views[eye].pose);
+             m_eyeView[eye] = vpuScale * view * invVpuScale;
+             m_nextProj[eye].SetPerspectiveFovRH(views[eye].fov.angleLeft, views[eye].fov.angleRight, views[eye].fov.angleDown, views[eye].fov.angleUp, zNear, zFar);
++            if (bgfx::getCaps()->homogeneousDepth)
++            {
++               // SetPerspectiveFovRH produces D3D [0, w] clip Z; OpenGL ES requires [-w, +w] (z' = 2*z - w)
++               static constexpr Matrix3D d3dToGlZ {
++                  1.f, 0.f,  0.f, 0.f,
++                  0.f, 1.f,  0.f, 0.f,
++                  0.f, 0.f,  2.f, 0.f,
++                  0.f, 0.f, -1.f, 1.f
++               };
++               m_nextProj[eye] = m_nextProj[eye] * d3dToGlZ;
++            }
+             m_eyeProj[eye] = vpuScale * m_nextProj[eye];
+          }
+ 
+@@ -1571,17 +1697,22 @@ void VRDevice::RenderFrame(RenderDevice* rd, const std::function<void(RenderTarg
+          uint32_t depthImageIndex = 0;
+          constexpr XrSwapchainImageAcquireInfo acquireInfo { XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO, nullptr };
+          OPENXR_CHECK(xrAcquireSwapchainImage(m_colorSwapchainInfo.swapchain, &acquireInfo, &colorImageIndex), "Failed to acquire Image from the Color Swapchian");
+-         OPENXR_CHECK(xrAcquireSwapchainImage(m_depthSwapchainInfo.swapchain, &acquireInfo, &depthImageIndex), "Failed to acquire Image from the Depth Swapchian");
++         if (m_depthExtensionSupported)
++            OPENXR_CHECK(xrAcquireSwapchainImage(m_depthSwapchainInfo.swapchain, &acquireInfo, &depthImageIndex), "Failed to acquire Image from the Depth Swapchian");
+ 
+          XrSwapchainImageWaitInfo waitInfo = { XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO };
+          waitInfo.timeout = XR_INFINITE_DURATION;
+          OPENXR_CHECK(xrWaitSwapchainImage(m_colorSwapchainInfo.swapchain, &waitInfo), "Failed to wait for Image from the Color Swapchain");
+-         OPENXR_CHECK(xrWaitSwapchainImage(m_depthSwapchainInfo.swapchain, &waitInfo), "Failed to wait for Image from the Depth Swapchain");
++         if (m_depthExtensionSupported)
++            OPENXR_CHECK(xrWaitSwapchainImage(m_depthSwapchainInfo.swapchain, &waitInfo), "Failed to wait for Image from the Depth Swapchain");
+ 
+          // Use the full range of recommended image size to achieve optimum resolution
+          const XrRect2Di imageRect = { { 0, 0 }, { (int32_t)m_colorSwapchainInfo.width, (int32_t)m_colorSwapchainInfo.height } };
+-         assert(m_colorSwapchainInfo.width == m_depthSwapchainInfo.width);
+-         assert(m_colorSwapchainInfo.height == m_depthSwapchainInfo.height);
++         if (m_depthExtensionSupported)
++         {
++            assert(m_colorSwapchainInfo.width == m_depthSwapchainInfo.width);
++            assert(m_colorSwapchainInfo.height == m_depthSwapchainInfo.height);
++         }
+ 
+          // Fill out the XrCompositionLayerProjectionView structure specifying the pose and fov from the view.
+          for (uint32_t i = 0; i < viewCount; i++)
+@@ -1609,44 +1740,65 @@ void VRDevice::RenderFrame(RenderDevice* rd, const std::function<void(RenderTarg
+          // Prepare frame with the acquired views to limit position-visual latency (limit motion sickness)
+          // This can't be done earlier since view acquisition is done for the predicted frame display time (which we have only after xrWaitFrame) 
+          // and we also need OpenXR to selected color/depth render target from xrAcquireSwapchainImage
+-         RenderTarget* vrRenderTarget = m_swapchainRenderTargets[colorImageIndex + depthImageIndex * m_colorSwapchainInfo.imageViews.size()].get();
++         const size_t rtIndex = colorImageIndex + (m_depthExtensionSupported ? depthImageIndex * m_colorSwapchainInfo.imageViews.size() : 0);
++         RenderTarget* vrRenderTarget = m_swapchainRenderTargets[rtIndex].get();
+          if (vrRenderTarget == nullptr)
+          {
+             const uint16_t nViews = static_cast<uint16_t>(m_viewConfigurationViews.size());
+-            bgfx::Attachment colorAttachment, depthAttachment;
++            bgfx::Attachment colorAttachment;
+             colorAttachment.init(m_colorSwapchainInfo.imageViews[colorImageIndex], bgfx::Access::Write, 0, nViews, 0, BGFX_ATTACHMENT_NONE);
+-            depthAttachment.init(m_depthSwapchainInfo.imageViews[depthImageIndex], bgfx::Access::Write, 0, nViews, 0, BGFX_ATTACHMENT_NONE);
+-            const bgfx::Attachment attachments[] = { colorAttachment, depthAttachment };
+-            const bgfx::FrameBufferHandle fbh = bgfx::createFrameBuffer(2, attachments);
+-            m_swapchainRenderTargets[colorImageIndex + depthImageIndex * m_colorSwapchainInfo.imageViews.size()]
+-               = std::make_unique<RenderTarget>(rd, SurfaceType::RT_STEREO, fbh, colorAttachment.handle, m_colorSwapchainInfo.format, depthAttachment.handle, m_depthSwapchainInfo.format,
+-                  std::format("VRSwapchain [{}/{}]", colorImageIndex, depthImageIndex), m_colorSwapchainInfo.width, m_colorSwapchainInfo.height, colorFormat::RGBA);
+-            vrRenderTarget = m_swapchainRenderTargets[colorImageIndex + depthImageIndex * m_colorSwapchainInfo.imageViews.size()].get();
++            if (m_depthExtensionSupported)
++            {
++               bgfx::Attachment depthAttachment;
++               depthAttachment.init(m_depthSwapchainInfo.imageViews[depthImageIndex], bgfx::Access::Write, 0, nViews, 0, BGFX_ATTACHMENT_NONE);
++               const bgfx::Attachment attachments[] = { colorAttachment, depthAttachment };
++               const bgfx::FrameBufferHandle fbh = bgfx::createFrameBuffer(2, attachments);
++               m_swapchainRenderTargets[rtIndex]
++                  = std::make_unique<RenderTarget>(rd, SurfaceType::RT_STEREO, fbh, colorAttachment.handle, m_colorSwapchainInfo.format, depthAttachment.handle, m_depthSwapchainInfo.format,
++                     std::format("VRSwapchain [{}/{}]", colorImageIndex, depthImageIndex), m_colorSwapchainInfo.width, m_colorSwapchainInfo.height, colorFormat::RGBA, false);
++            }
++            else
++            {
++               const bgfx::FrameBufferHandle fbh = bgfx::createFrameBuffer(1, &colorAttachment);
++               m_swapchainRenderTargets[rtIndex]
++                  = std::make_unique<RenderTarget>(rd, SurfaceType::RT_STEREO, fbh, colorAttachment.handle, m_colorSwapchainInfo.format, bgfx::TextureHandle(BGFX_INVALID_HANDLE), bgfx::TextureFormat::Count,
++                     std::format("VRSwapchain [{}]", colorImageIndex), m_colorSwapchainInfo.width, m_colorSwapchainInfo.height, colorFormat::RGBA, false);
++            }
++            vrRenderTarget = m_swapchainRenderTargets[rtIndex].get();
+          }
+ 
+-         submitFrame(vrRenderTarget);
++         const bool frameSubmitted = submitFrame(vrRenderTarget);
+ 
+-         // Fill out the XrCompositionLayerProjection structure for usage with xrEndFrame().
+-         renderLayerInfo.layerProjection.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT | XR_COMPOSITION_LAYER_CORRECT_CHROMATIC_ABERRATION_BIT;
+-         renderLayerInfo.layerProjection.space = m_referenceSpace;
+-         renderLayerInfo.layerProjection.viewCount = static_cast<uint32_t>(renderLayerInfo.layerProjectionViews.size());
+-         renderLayerInfo.layerProjection.views = renderLayerInfo.layerProjectionViews.data();
++#if BX_PLATFORM_ANDROID
++         if (frameSubmitted && m_rendererType == bgfx::RendererType::OpenGLES)
++            glFlush();
++#endif
+ 
+          // Give the swapchain image back to OpenXR, allowing the compositor to use the image.
+          constexpr XrSwapchainImageReleaseInfo releaseInfo { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO, nullptr };
+          OPENXR_CHECK(xrReleaseSwapchainImage(m_colorSwapchainInfo.swapchain, &releaseInfo), "Failed to release Image back to the Color Swapchain");
+-         OPENXR_CHECK(xrReleaseSwapchainImage(m_depthSwapchainInfo.swapchain, &releaseInfo), "Failed to release Image back to the Depth Swapchain");
++         if (m_depthExtensionSupported)
++            OPENXR_CHECK(xrReleaseSwapchainImage(m_depthSwapchainInfo.swapchain, &releaseInfo), "Failed to release Image back to the Depth Swapchain");
+ 
+-         // Add passthrough layer first (background)
+-         if (m_passthroughEnabled && m_passthroughLayer != XR_NULL_HANDLE)
++         if (frameSubmitted)
+          {
+-            renderLayerInfo.layerPassthrough.layerHandle = m_passthroughLayer;
+-            renderLayerInfo.layerPassthrough.flags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+-            renderLayerInfo.layerPassthrough.space = XR_NULL_HANDLE;
+-            renderLayerInfo.layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&renderLayerInfo.layerPassthrough));
+-         }
++            // Fill out the XrCompositionLayerProjection structure for usage with xrEndFrame().
++            renderLayerInfo.layerProjection.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT | XR_COMPOSITION_LAYER_CORRECT_CHROMATIC_ABERRATION_BIT;
++            renderLayerInfo.layerProjection.space = m_referenceSpace;
++            renderLayerInfo.layerProjection.viewCount = static_cast<uint32_t>(renderLayerInfo.layerProjectionViews.size());
++            renderLayerInfo.layerProjection.views = renderLayerInfo.layerProjectionViews.data();
++
++            // Add passthrough layer first (background)
++            if (m_passthroughEnabled && m_passthroughLayer != XR_NULL_HANDLE)
++            {
++               renderLayerInfo.layerPassthrough.layerHandle = m_passthroughLayer;
++               renderLayerInfo.layerPassthrough.flags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
++               renderLayerInfo.layerPassthrough.space = XR_NULL_HANDLE;
++               renderLayerInfo.layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&renderLayerInfo.layerPassthrough));
++            }
+ 
+-         renderLayerInfo.layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&renderLayerInfo.layerProjection));
++            renderLayerInfo.layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&renderLayerInfo.layerProjection));
++         }
+ 
+          // The LiveUI draw list is executed inside the projection layer as world-space geometry on the quad
+          // whose scene-space corners UpdateUIPointer computes (see RenderView / RenderUIScene). This goes
+diff --git a/src/renderer/VRDevice.h b/src/renderer/VRDevice.h
+index 29d1083..af54cd1 100644
+--- a/src/renderer/VRDevice.h
++++ b/src/renderer/VRDevice.h
+@@ -24,7 +24,7 @@
+       #define XR_USE_TIMESPEC
+       #define XR_USE_PLATFORM_ANDROID
+       #define XR_USE_GRAPHICS_API_VULKAN
+-      //#define XR_USE_GRAPHICS_API_OPENGL_ES
++      #define XR_USE_GRAPHICS_API_OPENGL_ES
+    #elif BX_PLATFORM_LINUX
+       #define XR_USE_TIMESPEC
+       #define XR_USE_GRAPHICS_API_VULKAN
+@@ -283,10 +283,11 @@ public:
+    void CreateSession();
+    void ReleaseSession();
+    void* GetGraphicContext() const;
++   bool MakeGraphicContextCurrent();
+    void* GetGraphicPlatformQueue() const;
+    bgfx::RendererType::Enum GetGraphicContextType() const;
+    void PollEvents();
+-   void RenderFrame(class RenderDevice* rd, const std::function<void(RenderTarget* vrRenderTarget)>& submitFrame);
++   void RenderFrame(class RenderDevice* rd, const std::function<bool(RenderTarget* vrRenderTarget)>& submitFrame);
+    unsigned int GetUISurfaceWidth() const { return m_uiSurfaceWidth; }
+    unsigned int GetUISurfaceHeight() const { return m_uiSurfaceHeight; }
+    // Copies the UI quad corners (scene VPU coordinates) published by the render thread; false when the UI is not shown
+@@ -419,7 +420,22 @@ private:
+    PFN_xrGetDisplayRefreshRateFB m_xrGetDisplayRefreshRateFB = nullptr;
+    PFN_xrRequestDisplayRefreshRateFB m_xrRequestDisplayRefreshRateFB = nullptr;
+    int m_displayRefreshRateMode = 0;
++   float m_resFactor = -1.f;
+    void ApplyDisplayRefreshRate();
++   #if BX_PLATFORM_ANDROID
++   // Standalone headset tuning: tell the runtime which threads are latency critical (keeps them on the big cores) and request sustained high CPU/GPU clocks
++   bool m_androidThreadSettingsSupported = false;
++   bool m_perfSettingsSupported = false;
++   PFN_xrSetAndroidApplicationThreadKHR m_xrSetAndroidApplicationThreadKHR = nullptr;
++   PFN_xrPerfSettingsSetPerformanceLevelEXT m_xrPerfSettingsSetPerformanceLevelEXT = nullptr;
++   uint32_t m_mainThreadTid = 0;
++   // Fixed foveated rendering (XR_FB_foveation): the runtime renders the periphery of each eye at reduced density
++   bool m_foveationSupported = false;
++   PFN_xrCreateFoveationProfileFB m_xrCreateFoveationProfileFB = nullptr;
++   PFN_xrDestroyFoveationProfileFB m_xrDestroyFoveationProfileFB = nullptr;
++   PFN_xrUpdateSwapchainFB m_xrUpdateSwapchainFB = nullptr;
++   XrFoveationProfileFB m_foveationProfile = XR_NULL_HANDLE;
++   #endif
+    // Resolves the UI quad pose (anchored when interactive, head locked otherwise)
+    // into scene-space corners, and raycasts the active controller aim poses
+    // against it, filling m_uiPointer (view-space endpoints, UV, trigger state
+diff --git a/src/renderer/XRGraphicBackend.h b/src/renderer/XRGraphicBackend.h
+index ef328ee..4b406cb 100644
+--- a/src/renderer/XRGraphicBackend.h
++++ b/src/renderer/XRGraphicBackend.h
+@@ -10,6 +10,7 @@ public:
+    virtual ~XRGraphicBackend() = default;
+ 
+    virtual void* GetGraphicContext() const = 0;
++   virtual bool MakeGraphicContextCurrent() { return true; }
+    virtual void* GetGraphicPlatformQueue() { return nullptr; }
+    virtual bgfx::RendererType::Enum GetRendererType() const = 0;
+    virtual void* GetGraphicsBinding() = 0;
+@@ -23,7 +24,7 @@ public:
+    virtual const std::vector<int64_t> GetSupportedColorSwapchainFormats() = 0;
+    virtual const std::vector<int64_t> GetSupportedDepthSwapchainFormats() = 0;
+ 
+-   int64_t SelectColorSwapchainFormat(const std::vector<int64_t>& formats)
++   virtual int64_t SelectColorSwapchainFormat(const std::vector<int64_t>& formats)
+    {
+       const std::vector<int64_t>& supportSwapchainFormats = GetSupportedColorSwapchainFormats();
+       const std::vector<int64_t>::const_iterator& swapchainFormatIt
+diff --git a/src/renderer/XROpenGLESBackend.h b/src/renderer/XROpenGLESBackend.h
+new file mode 100644
+index 0000000..8a7d1c3
+--- /dev/null
++++ b/src/renderer/XROpenGLESBackend.h
+@@ -0,0 +1,135 @@
++// license:GPLv3+
++
++#pragma once
++
++#include <EGL/egl.h>
++#include <GLES3/gl3.h>
++
++#include "XRGraphicBackend.h"
++
++class XROpenGLESBackend final : public XRGraphicBackend
++{
++public:
++   XROpenGLESBackend(XrInstance instance, XrSystemId system)
++   {
++      PFN_xrGetOpenGLESGraphicsRequirementsKHR getRequirements = nullptr;
++      XrGraphicsRequirementsOpenGLESKHR requirements { XR_TYPE_GRAPHICS_REQUIREMENTS_OPENGL_ES_KHR };
++      if (XR_FAILED(xrGetInstanceProcAddr(instance, "xrGetOpenGLESGraphicsRequirementsKHR", reinterpret_cast<PFN_xrVoidFunction*>(&getRequirements)))
++         || !getRequirements || XR_FAILED(getRequirements(instance, system, &requirements)))
++      {
++         PLOGE << "OpenXR OpenGL ES graphics requirements are unavailable";
++         return;
++      }
++
++      m_display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
++      const EGLint configAttributes[] = { EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT, EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
++         EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_NONE };
++      EGLConfig config {};
++      EGLint count = 0;
++      if (m_display == EGL_NO_DISPLAY || !eglInitialize(m_display, nullptr, nullptr)
++         || !eglBindAPI(EGL_OPENGL_ES_API) || !eglChooseConfig(m_display, configAttributes, &config, 1, &count) || count == 0)
++      {
++         PLOGE << "Could not choose an EGL config for OpenXR: " << eglGetError();
++         return;
++      }
++
++      const EGLint surfaceAttributes[] = { EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE };
++      const EGLint contextAttributes[] = { EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE };
++      m_surface = eglCreatePbufferSurface(m_display, config, surfaceAttributes);
++      m_context = eglCreateContext(m_display, config, EGL_NO_CONTEXT, contextAttributes);
++      if (m_surface == EGL_NO_SURFACE || m_context == EGL_NO_CONTEXT || !eglMakeCurrent(m_display, m_surface, m_surface, m_context))
++      {
++         PLOGE << "Could not make the OpenXR EGL context current: " << eglGetError();
++         return;
++      }
++
++      GLint major = 0;
++      GLint minor = 0;
++      glGetIntegerv(GL_MAJOR_VERSION, &major);
++      glGetIntegerv(GL_MINOR_VERSION, &minor);
++      const XrVersion version = XR_MAKE_VERSION(major, minor, 0);
++      if (version < requirements.minApiVersionSupported || version > requirements.maxApiVersionSupported)
++      {
++         PLOGE << "OpenGL ES " << major << '.' << minor << " is outside the OpenXR graphics requirements";
++         return;
++      }
++      m_binding.display = m_display;
++      m_binding.config = config;
++      m_binding.context = m_context;
++      eglMakeCurrent(m_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
++      PLOGI << "Created OpenXR OpenGL ES " << major << '.' << minor << " context";
++   }
++
++   ~XROpenGLESBackend() override
++   {
++      if (m_context != EGL_NO_CONTEXT)
++      {
++         if (eglGetCurrentContext() == m_context)
++            eglMakeCurrent(m_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
++         eglDestroyContext(m_display, m_context);
++      }
++      if (m_surface != EGL_NO_SURFACE)
++         eglDestroySurface(m_display, m_surface);
++   }
++
++   void* GetGraphicContext() const override { return m_binding.context; }
++   bool MakeGraphicContextCurrent() override { return eglMakeCurrent(m_display, m_surface, m_surface, m_context) == EGL_TRUE; }
++   bgfx::RendererType::Enum GetRendererType() const override { return bgfx::RendererType::OpenGLES; }
++   void* GetGraphicsBinding() override { return &m_binding; }
++
++   XrSwapchainImageBaseHeader* AllocateSwapchainImageData(XrSwapchain swapchain, VRDevice::SwapchainType, uint32_t count) override
++   {
++      auto& images = m_images[swapchain];
++      images.assign(count, { XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR });
++      return reinterpret_cast<XrSwapchainImageBaseHeader*>(images.data());
++   }
++
++   void FreeSwapchainImageData(XrSwapchain swapchain) override { m_images.erase(swapchain); }
++
++   void* GetSwapchainImage(XrSwapchain swapchain, uint32_t index) override
++   {
++      return reinterpret_cast<void*>(static_cast<uintptr_t>(m_images.at(swapchain).at(index).image));
++   }
++
++   void CreateImageViews(VRDevice::SwapchainInfo& swapchain) override
++   {
++      PLOGI << "OpenGL ES swapchain format: 0x" << std::hex << swapchain.backendFormat << std::dec;
++      uint64_t flags = BGFX_TEXTURE_RT | BGFX_TEXTURE_RT_WRITE_ONLY;
++      switch (swapchain.backendFormat)
++      {
++      case GL_SRGB8_ALPHA8: flags |= BGFX_TEXTURE_SRGB; [[fallthrough]];
++      case GL_RGBA8: swapchain.format = bgfx::TextureFormat::RGBA8; break;
++      case GL_DEPTH24_STENCIL8: swapchain.format = bgfx::TextureFormat::D24S8; flags |= BGFX_TEXTURE_BLIT_DST; break;
++      case GL_DEPTH_COMPONENT32F: swapchain.format = bgfx::TextureFormat::D32F; flags |= BGFX_TEXTURE_BLIT_DST; break;
++      case GL_DEPTH_COMPONENT24: swapchain.format = bgfx::TextureFormat::D24; flags |= BGFX_TEXTURE_BLIT_DST; break;
++      case GL_DEPTH_COMPONENT16: swapchain.format = bgfx::TextureFormat::D16; flags |= BGFX_TEXTURE_BLIT_DST; break;
++      default: PLOGE << "Unsupported OpenGL ES swapchain format: " << swapchain.backendFormat; return;
++      }
++      for (const auto& image : m_images.at(swapchain.swapchain))
++         swapchain.imageViews.push_back(bgfx::createTexture2D(static_cast<uint16_t>(swapchain.width),
++            static_cast<uint16_t>(swapchain.height), false, static_cast<uint16_t>(swapchain.arraySize), swapchain.format,
++            flags, nullptr, static_cast<uintptr_t>(image.image)));
++   }
++
++   int64_t SelectColorSwapchainFormat(const std::vector<int64_t>& formats) override
++   {
++      // Iterate our preference order so GL_SRGB8_ALPHA8 is chosen over GL_RGBA8 regardless of runtime list order
++      for (const int64_t preferred : GetSupportedColorSwapchainFormats())
++         if (std::ranges::find(formats, preferred) != formats.end())
++            return preferred;
++      return XRGraphicBackend::SelectColorSwapchainFormat(formats);
++   }
++
++   const std::vector<int64_t> GetSupportedColorSwapchainFormats() override { return { GL_SRGB8_ALPHA8, GL_RGBA8 }; }
++   const std::vector<int64_t> GetSupportedDepthSwapchainFormats() override
++   {
++      return { GL_DEPTH24_STENCIL8, GL_DEPTH_COMPONENT32F, GL_DEPTH_COMPONENT24, GL_DEPTH_COMPONENT16 };
++   }
++
++private:
++   EGLDisplay m_display = EGL_NO_DISPLAY;
++   EGLSurface m_surface = EGL_NO_SURFACE;
++   EGLContext m_context = EGL_NO_CONTEXT;
++   XrGraphicsBindingOpenGLESAndroidKHR m_binding { XR_TYPE_GRAPHICS_BINDING_OPENGL_ES_ANDROID_KHR };
++   std::unordered_map<XrSwapchain, std::vector<XrSwapchainImageOpenGLESKHR>> m_images;
++};
+diff --git a/src/renderer/typedefs3D.h b/src/renderer/typedefs3D.h
+index 1380aad..71d437c 100644
+--- a/src/renderer/typedefs3D.h
++++ b/src/renderer/typedefs3D.h
+@@ -121,6 +121,7 @@ enum colorFormat
+    RGB10,
+    RGB16F,
+    RGB32F,
++   RG11B10F, // 32bit packed HDR float, no alpha (BGFX only; used for VR scene targets to halve memory bandwidth)
+ 
+    SRGB,
+    SRGB8,
+diff --git a/src/shaders/bgfx/common.sh b/src/shaders/bgfx/common.sh
+index a9dbb9a..991419c 100644
+--- a/src/shaders/bgfx/common.sh
++++ b/src/shaders/bgfx/common.sh
+@@ -583,3 +583,22 @@ vec3 rotate_to_vector_upper(const vec3 vec, const vec3 normal)
+ 	const vec3 spherePoint = vec3(sqrt(1.0 - uv.y * uv.y) * vec2(ct, st), uv.y);
+ 	return normal + spherePoint;
+ }*/
++// Stereo eye selection.
++// GLES: with VPX_ESSL_MULTIVIEW both eyes are drawn by one pass (GL_OVR_multiview2, stereo vertex shaders get num_views=2) and the eye
++// is the view id. This needs the matching engine switch (RenderDevice::SupportLayeredRendering) and a multiview framebuffer.
++// Without it, GLES draws one framebuffer layer at a time and the eye comes from the 'layer' uniform.
++#define VPX_ESSL_MULTIVIEW 1
++#if defined(TARGET_essl) && defined(STEREO) && VPX_ESSL_MULTIVIEW
++   #define VPX_MULTIVIEW 1
++   #if BGFX_SHADER_TYPE_VERTEX
++      layout(num_views = 2) in;
++   #endif
++   #define VPX_STEREO_EYE int(gl_ViewID_OVR)
++   #define VPX_EYE_INDEX float(gl_ViewID_OVR)
++#elif defined(TARGET_essl)
++   #define VPX_STEREO_EYE int(round(layer.x))
++   #define VPX_EYE_INDEX (layer.x + float(gl_InstanceID))
++#else
++   #define VPX_STEREO_EYE gl_InstanceID
++   #define VPX_EYE_INDEX (layer.x + float(gl_InstanceID))
++#endif
+diff --git a/src/shaders/bgfx/vs_ball.sc b/src/shaders/bgfx/vs_ball.sc
+index 7cac24d..ac23852 100644
+--- a/src/shaders/bgfx/vs_ball.sc
++++ b/src/shaders/bgfx/vs_ball.sc
+@@ -18,10 +18,10 @@ uniform mat4 orientation;
+     uniform mat4 matWorldViewInverse[2];
+     uniform mat4 matRotViewProj[2];
+     uniform vec4 cameraPosWorld[2];
+-    #define mWorldView        matWorldView[gl_InstanceID]
+-    #define mWorldViewInverse matWorldViewInverse[gl_InstanceID]
+-    #define mRotViewProj      matRotViewProj[gl_InstanceID]
+-    #define cCameraPosWorld   cameraPosWorld[gl_InstanceID].xyz
++    #define mWorldView        matWorldView[VPX_STEREO_EYE]
++    #define mWorldViewInverse matWorldViewInverse[VPX_STEREO_EYE]
++    #define mRotViewProj      matRotViewProj[VPX_STEREO_EYE]
++    #define cCameraPosWorld   cameraPosWorld[VPX_STEREO_EYE].xyz
+ #else
+     uniform mat4 matWorldView;
+     uniform mat4 matWorldViewInverse;
+@@ -54,8 +54,10 @@ void main()
+     v_texcoord0 = a_texcoord0;
+     v_worldPos = mul(mWorldView, pos).xyz;
+     #ifdef STEREO
++        #ifndef TARGET_essl
+         gl_Layer = gl_InstanceID;
+-        v_eye = layer.x + gl_InstanceID;
++        #endif
++        v_eye = VPX_EYE_INDEX;
+     #endif
+     // Camera-relative clip transform: subtract camera world pos on the GPU to keep magnitudes small.
+     vec3 wpos_rel = tpos.xyz - cCameraPosWorld;
+diff --git a/src/shaders/bgfx/vs_ball_raycast.sc b/src/shaders/bgfx/vs_ball_raycast.sc
+index f8e526e..8c80bc7 100644
+--- a/src/shaders/bgfx/vs_ball_raycast.sc
++++ b/src/shaders/bgfx/vs_ball_raycast.sc
+@@ -12,8 +12,8 @@ $output v_rayOriginView, v_rayDirView, v_rayOriginObj, v_rayDirObj
+     uniform vec4 layer;
+     uniform mat4 matProjInv[2];
+     uniform mat4 ballViewToObj[2];
+-    #define mProjInv      matProjInv[gl_InstanceID]
+-    #define mBallViewToObj ballViewToObj[gl_InstanceID]
++    #define mProjInv      matProjInv[VPX_STEREO_EYE]
++    #define mBallViewToObj ballViewToObj[VPX_STEREO_EYE]
+ #else
+     uniform mat4 matProjInv;
+     uniform mat4 ballViewToObj;
+@@ -29,14 +29,20 @@ void main()
+     // not assumed to be the view space origin, which it is not with scene scale, layback, stereo eye shift or orthographic
+     // views. The unprojected w only depends on the clip depth, so the points are linear across the quad and interpolate
+     // exactly. The ray is also expressed in unit sphere space (affine, so with the same ray parameter)
++    #if BGFX_SHADER_LANGUAGE_GLSL || BGFX_SHADER_LANGUAGE_ESSL
++    const vec4 p0 = mul(mProjInv, vec4(a_position.xy, -1.0, 1.0));
++    #else
+     const vec4 p0 = mul(mProjInv, vec4(a_position.xy, 0.0, 1.0));
++    #endif
+     const vec4 p1 = mul(mProjInv, vec4(a_position.xy, 1.0, 1.0));
+     v_rayOriginView = p0.xyz / p0.w;
+     v_rayDirView = p1.xyz / p1.w - v_rayOriginView;
+     v_rayOriginObj = mul(mBallViewToObj, vec4(v_rayOriginView, 1.0)).xyz;
+     v_rayDirObj = mul(mBallViewToObj, vec4(v_rayDirView, 0.0)).xyz;
+     #ifdef STEREO
++        #ifndef TARGET_essl
+         gl_Layer = gl_InstanceID;
+-        v_eye = layer.x + gl_InstanceID;
++        #endif
++        v_eye = VPX_EYE_INDEX;
+     #endif
+ }
+diff --git a/src/shaders/bgfx/vs_ball_trail.sc b/src/shaders/bgfx/vs_ball_trail.sc
+index be46395..2d20de6 100644
+--- a/src/shaders/bgfx/vs_ball_trail.sc
++++ b/src/shaders/bgfx/vs_ball_trail.sc
+@@ -15,8 +15,8 @@ $output v_worldPos
+     uniform vec4 layer;
+     uniform mat4 matRotViewProj[2];
+     uniform vec4 cameraPosWorld[2];
+-    #define mRotViewProj    matRotViewProj[gl_InstanceID]
+-    #define cCameraPosWorld cameraPosWorld[gl_InstanceID].xyz
++    #define mRotViewProj    matRotViewProj[VPX_STEREO_EYE]
++    #define cCameraPosWorld cameraPosWorld[VPX_STEREO_EYE].xyz
+ #else
+     uniform mat4 matRotViewProj;
+     uniform vec4 cameraPosWorld;
+@@ -35,8 +35,10 @@ void main()
+         v_clipDistance = dot(clip_plane, pos);
+     #endif
+     #ifdef STEREO
++        #ifndef TARGET_essl
+         gl_Layer = gl_InstanceID;
+-        v_eye = layer.x + gl_InstanceID;
++        #endif
++        v_eye = VPX_EYE_INDEX;
+     #endif
+     // Camera-relative clip transform: subtract camera world pos on the GPU to keep magnitudes small.
+     vec3 wpos_rel = a_position.xyz - cCameraPosWorld;
+diff --git a/src/shaders/bgfx/vs_basic.sc b/src/shaders/bgfx/vs_basic.sc
+index 596f203..9c15a5b 100644
+--- a/src/shaders/bgfx/vs_basic.sc
++++ b/src/shaders/bgfx/vs_basic.sc
+@@ -43,8 +43,10 @@ uniform mat4 matWorld;
+ void main()
+ {
+     #ifdef STEREO
++        #ifndef TARGET_essl
+         gl_Layer = gl_InstanceID;
+-        v_eye = layer.x + gl_InstanceID;
++        #endif
++        v_eye = VPX_EYE_INDEX;
+     #endif
+     vec4 pos = vec4(a_position, 1.0);
+     vec4 tpos = mul(matWorld, pos);
+diff --git a/src/shaders/bgfx/vs_dmd.sc b/src/shaders/bgfx/vs_dmd.sc
+index 80546a2..4a0f9c5 100644
+--- a/src/shaders/bgfx/vs_dmd.sc
++++ b/src/shaders/bgfx/vs_dmd.sc
+@@ -8,13 +8,17 @@ $output v_texcoord0, v_texcoord1
+ 
+ #include "common.sh"
+ 
++#if defined(STEREO) && defined(TARGET_essl)
++    uniform vec4 layer;
++#endif
++
+ #ifdef WORLD
+ 	uniform mat4 matWorld;
+ 	#ifdef STEREO
+ 		uniform mat4 matRotViewProj[2];
+ 		uniform vec4 cameraPosWorld[2];
+-		#define mRotViewProj    matRotViewProj[gl_InstanceID]
+-		#define cCameraPosWorld cameraPosWorld[gl_InstanceID].xyz
++		#define mRotViewProj    matRotViewProj[VPX_STEREO_EYE]
++		#define cCameraPosWorld cameraPosWorld[VPX_STEREO_EYE].xyz
+ 	#else
+ 		uniform mat4 matRotViewProj;
+ 		uniform vec4 cameraPosWorld;
+@@ -38,7 +42,9 @@ void main()
+ 	v_texcoord0 = glassArea.xy + a_texcoord0 * glassArea.zw; // Glass
+ 	v_texcoord1 = a_texcoord0 * vec2(1.0 + glassPadLeft + glassPadRight, 1.0 + glassPadTop + glassPadBottom) - vec2(glassPadLeft, glassPadTop); // Display
+ 	#ifdef STEREO
++		#ifndef TARGET_essl
+ 		gl_Layer = gl_InstanceID;
++		#endif
+ 	#endif
+ 	#ifdef WORLD
+ 		// Camera-relative clip transform: subtract camera world pos on the GPU to keep magnitudes small.
+diff --git a/src/shaders/bgfx/vs_flasher.sc b/src/shaders/bgfx/vs_flasher.sc
+index 2087ca7..6afc021 100644
+--- a/src/shaders/bgfx/vs_flasher.sc
++++ b/src/shaders/bgfx/vs_flasher.sc
+@@ -8,11 +8,15 @@ $output v_tablePos, v_texcoord0
+ 
+ #include "common.sh"
+ 
++#if defined(STEREO) && defined(TARGET_essl)
++    uniform vec4 layer;
++#endif
++
+ #ifdef STEREO
+ 	uniform mat4 matRotViewProj[2];
+ 	uniform vec4 cameraPosWorld[2];
+-	#define mRotViewProj    matRotViewProj[gl_InstanceID]
+-	#define cCameraPosWorld cameraPosWorld[gl_InstanceID].xyz
++	#define mRotViewProj    matRotViewProj[VPX_STEREO_EYE]
++	#define cCameraPosWorld cameraPosWorld[VPX_STEREO_EYE].xyz
+ #else
+ 	uniform mat4 matRotViewProj;
+ 	uniform vec4 cameraPosWorld;
+@@ -29,7 +33,9 @@ void main()
+ 	v_tablePos = a_position.xyz;
+ 	v_texcoord0 = a_texcoord0;
+ 	#ifdef STEREO
++		#ifndef TARGET_essl
+ 		gl_Layer = gl_InstanceID;
++		#endif
+ 	#endif
+ 	#ifdef CLIP
+ 		v_clipDistance = dot(clip_plane, pos);
+diff --git a/src/shaders/bgfx/vs_imgui.sc b/src/shaders/bgfx/vs_imgui.sc
+index 21d1c34..85dc839 100644
+--- a/src/shaders/bgfx/vs_imgui.sc
++++ b/src/shaders/bgfx/vs_imgui.sc
+@@ -19,8 +19,10 @@ void main()
+     #ifdef STEREO
+         // Target eye: the instance index for layered rendering, or the activated layer
+         // index when the backend renders each layer through a dedicated pass
+-        float eye = layer.x + float(gl_InstanceID);
++        float eye = VPX_EYE_INDEX;
++        #ifndef TARGET_essl
+         gl_Layer = gl_InstanceID;
++        #endif
+         #define mWorldView matWorldView[int(round(eye))]
+     #else
+         #define mWorldView matWorldView
+diff --git a/src/shaders/bgfx/vs_light.sc b/src/shaders/bgfx/vs_light.sc
+index 021e2fe..d7bf1b5 100644
+--- a/src/shaders/bgfx/vs_light.sc
++++ b/src/shaders/bgfx/vs_light.sc
+@@ -8,11 +8,15 @@ $output v_tablePos
+ 
+ #include "common.sh"
+ 
++#if defined(STEREO) && defined(TARGET_essl)
++    uniform vec4 layer;
++#endif
++
+ #ifdef STEREO
+ 	uniform mat4 matRotViewProj[2];
+ 	uniform vec4 cameraPosWorld[2];
+-	#define mRotViewProj    matRotViewProj[gl_InstanceID]
+-	#define cCameraPosWorld cameraPosWorld[gl_InstanceID].xyz
++	#define mRotViewProj    matRotViewProj[VPX_STEREO_EYE]
++	#define cCameraPosWorld cameraPosWorld[VPX_STEREO_EYE].xyz
+ #else
+ 	uniform mat4 matRotViewProj;
+ 	uniform vec4 cameraPosWorld;
+@@ -28,7 +32,9 @@ void main()
+ 	vec4 pos = vec4(a_position, 1.0);
+ 	v_tablePos = a_position.xyz;
+ 	#ifdef STEREO
++		#ifndef TARGET_essl
+ 		gl_Layer = gl_InstanceID;
++		#endif
+ 	#endif
+ 	#ifdef CLIP
+ 		v_clipDistance = dot(clip_plane, pos);
+diff --git a/src/shaders/bgfx/vs_postprocess.sc b/src/shaders/bgfx/vs_postprocess.sc
+index f155023..106bb81 100644
+--- a/src/shaders/bgfx/vs_postprocess.sc
++++ b/src/shaders/bgfx/vs_postprocess.sc
+@@ -14,8 +14,10 @@ void main()
+ {
+    gl_Position = vec4(a_position.x, a_position.y, 0.0, 1.0);
+    #ifdef STEREO
++      #ifndef TARGET_essl
+       gl_Layer = gl_InstanceID;
+-      v_eye = layer.x + gl_InstanceID;
++      #endif
++      v_eye = VPX_EYE_INDEX;
+    #endif
+    
+    #if TEX_V_IS_UP
+diff --git a/src/shaders/bgfx/vs_pp_smaa_BlendingWeightCalculation.sc b/src/shaders/bgfx/vs_pp_smaa_BlendingWeightCalculation.sc
+index 9fabce4..6115e83 100644
+--- a/src/shaders/bgfx/vs_pp_smaa_BlendingWeightCalculation.sc
++++ b/src/shaders/bgfx/vs_pp_smaa_BlendingWeightCalculation.sc
+@@ -28,7 +28,9 @@ void main()
+ 	gl_Position = vec4(a_position.x, a_position.y, 0.0, 1.0);
+ #endif
+ 	#ifdef STEREO
++		#ifndef TARGET_essl
+ 		gl_Layer = gl_InstanceID;
+-		v_eye = layer.x + gl_InstanceID;
++		#endif
++		v_eye = VPX_EYE_INDEX;
+ 	#endif
+ }
+diff --git a/src/shaders/bgfx/vs_pp_smaa_EdgeDetection.sc b/src/shaders/bgfx/vs_pp_smaa_EdgeDetection.sc
+index 04eb3d1..5fd2a81 100644
+--- a/src/shaders/bgfx/vs_pp_smaa_EdgeDetection.sc
++++ b/src/shaders/bgfx/vs_pp_smaa_EdgeDetection.sc
+@@ -26,7 +26,9 @@ void main()
+ 	gl_Position = vec4(a_position.x, a_position.y, 0.0, 1.0);
+ #endif
+ 	#ifdef STEREO
++		#ifndef TARGET_essl
+ 		gl_Layer = gl_InstanceID;
+-		v_eye = layer.x + gl_InstanceID;
++		#endif
++		v_eye = VPX_EYE_INDEX;
+ 	#endif
+ }
+diff --git a/src/shaders/bgfx/vs_pp_smaa_NeighborhoodBlending.sc b/src/shaders/bgfx/vs_pp_smaa_NeighborhoodBlending.sc
+index 7a2b832..dbb6169 100644
+--- a/src/shaders/bgfx/vs_pp_smaa_NeighborhoodBlending.sc
++++ b/src/shaders/bgfx/vs_pp_smaa_NeighborhoodBlending.sc
+@@ -24,7 +24,9 @@ void main()
+ 	gl_Position = vec4(a_position.x, a_position.y, 0.0, 1.0);
+ #endif
+ 	#ifdef STEREO
++		#ifndef TARGET_essl
+ 		gl_Layer = gl_InstanceID;
+-		v_eye = layer.x + gl_InstanceID;
++		#endif
++		v_eye = VPX_EYE_INDEX;
+ 	#endif
+ }
+diff --git a/src/shaders/bgfx/vs_vr_mask.sc b/src/shaders/bgfx/vs_vr_mask.sc
+index 05297ea..72e9be3 100644
+--- a/src/shaders/bgfx/vs_vr_mask.sc
++++ b/src/shaders/bgfx/vs_vr_mask.sc
+@@ -12,5 +12,7 @@ void main()
+     int eye = int(a_normal.x);
+ 	gl_Position = mul(matWorldViewProj[eye], vec4(a_position, 1.0));
+ 	gl_Position.z = 0.0;
++	#ifndef TARGET_essl
+ 	gl_Layer = eye;
++	#endif
+ }
+diff --git a/src/ui/live/LiveUI.cpp b/src/ui/live/LiveUI.cpp
+index 8d2547e..c25b947 100644
+--- a/src/ui/live/LiveUI.cpp
++++ b/src/ui/live/LiveUI.cpp
+@@ -289,7 +289,7 @@ void LiveUI::UpdateScale()
+ // surface is created)
+ #ifdef ENABLE_XR
+       const unsigned int surfaceH = m_player->m_vrDevice->GetUISurfaceHeight();
+-      m_uiScale = surfaceH != 0 ? static_cast<float>(surfaceH) / 540.f : static_cast<float>(min(m_player->m_vrDevice->GetEyeWidth(), m_player->m_vrDevice->GetEyeHeight())) / 1000.f;
++      m_uiScale = surfaceH != 0 ? static_cast<float>(surfaceH) / 270.f : static_cast<float>(min(m_player->m_vrDevice->GetEyeWidth(), m_player->m_vrDevice->GetEyeHeight())) / 500.f;
+ #else
+       m_uiScale = static_cast<float>(min(m_player->m_vrDevice->GetEyeWidth(), m_player->m_vrDevice->GetEyeHeight())) / 2000.f;
+ #endif
+@@ -816,10 +816,12 @@ void LiveUI::RenderUIVR(const Vertex3Ds uiQuadScene[4], const ModelViewProj &uiM
+    m_uiPanelQuad->vtx.resize(4 * sizeof(ImDrawVert));
+    m_uiPanelQuad->idx.resize(6 * sizeof(ImDrawIdx));
+    ImDrawVert *const quadVtx = reinterpret_cast<ImDrawVert *>(m_uiPanelQuad->vtx.data());
+-   quadVtx[0].pos = ImVec2(0.f, 0.f);      quadVtx[0].uv = ImVec2(0.f, 0.f); quadVtx[0].col = IM_COL32_WHITE;
+-   quadVtx[1].pos = ImVec2(right, 0.f);    quadVtx[1].uv = ImVec2(1.f, 0.f); quadVtx[1].col = IM_COL32_WHITE;
+-   quadVtx[2].pos = ImVec2(0.f, bottom);   quadVtx[2].uv = ImVec2(0.f, 1.f); quadVtx[2].col = IM_COL32_WHITE;
+-   quadVtx[3].pos = ImVec2(right, bottom); quadVtx[3].uv = ImVec2(1.f, 1.f); quadVtx[3].col = IM_COL32_WHITE;
++   const float topV = bgfx::getCaps()->originBottomLeft ? 1.f : 0.f;
++   const float bottomV = 1.f - topV;
++   quadVtx[0].pos = ImVec2(0.f, 0.f);      quadVtx[0].uv = ImVec2(0.f, topV);    quadVtx[0].col = IM_COL32_WHITE;
++   quadVtx[1].pos = ImVec2(right, 0.f);    quadVtx[1].uv = ImVec2(1.f, topV);    quadVtx[1].col = IM_COL32_WHITE;
++   quadVtx[2].pos = ImVec2(0.f, bottom);   quadVtx[2].uv = ImVec2(0.f, bottomV); quadVtx[2].col = IM_COL32_WHITE;
++   quadVtx[3].pos = ImVec2(right, bottom); quadVtx[3].uv = ImVec2(1.f, bottomV); quadVtx[3].col = IM_COL32_WHITE;
+    ImDrawIdx *const quadIdx = reinterpret_cast<ImDrawIdx *>(m_uiPanelQuad->idx.data());
+    quadIdx[0] = 0; quadIdx[1] = 2; quadIdx[2] = 1; quadIdx[3] = 1; quadIdx[4] = 2; quadIdx[5] = 3;
+    m_rd->DrawTransientMesh(m_rd->m_uiShader, true, -10000.f, m_uiPanelQuad, RenderDevice::TRIANGLELIST, 0, 6);
+diff --git a/src/ui/live/PerfUI.cpp b/src/ui/live/PerfUI.cpp
+index f7a464a..693e2d8 100644
+--- a/src/ui/live/PerfUI.cpp
++++ b/src/ui/live/PerfUI.cpp
+@@ -47,7 +47,17 @@ void PerfUI::Update()
+ {
+    if (m_showPerf == PerfMode::PM_DISABLED)
+       return;
+-   
++
++   // When the overlay is enabled from settings (not toggled live), still arm the worst-frame logging once
++   static bool s_worstFrameLoggingArmed = false;
++   if (!s_worstFrameLoggingArmed)
++   {
++      s_worstFrameLoggingArmed = true;
++      m_player->m_logicProfiler.EnableWorstFrameLogging(true);
++      if (m_player->m_renderProfiler != &m_player->m_logicProfiler)
++         m_player->m_renderProfiler->EnableWorstFrameLogging(true);
++   }
++
+    ImGui::PushFont(nullptr, min(13.0f * m_uiScale, ImGui::GetIO().DisplaySize.x / 60.f));
+    
+    RenderFPS();
+diff --git a/src/ui/live/ingameui/InGameUIDefaultRenderer.cpp b/src/ui/live/ingameui/InGameUIDefaultRenderer.cpp
+index 2a78c37..3a3474b 100644
+--- a/src/ui/live/ingameui/InGameUIDefaultRenderer.cpp
++++ b/src/ui/live/ingameui/InGameUIDefaultRenderer.cpp
+@@ -78,8 +78,7 @@ void InGameUIDefaultRenderer::RenderPage(InGameUIPage& page, float elapsedS)
+    ImVec2 winSize;
+    if (m_player->m_vrDevice)
+    {
+-      winSize.x = min(0.25f * io.DisplaySize.x, 0.25f * io.DisplaySize.y);
+-      winSize.y = (1 / pinballCardAR) * winSize.x + 5.f * ImGui::GetTextLineHeightWithSpacing();
++      winSize = ImVec2(0.75f * io.DisplaySize.x, 0.85f * io.DisplaySize.y);
+       ImGui::SetNextWindowPos(ImVec2((animPos + 0.5f) * io.DisplaySize.x, 0.5f * io.DisplaySize.y), 0, ImVec2(0.5f, 0.5f));
+    }
+    else if (g_isMobile)
